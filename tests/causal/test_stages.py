@@ -417,3 +417,52 @@ def test_equalise_stage_is_deterministic(tiny):
     a = _equalise(tiny, layers=[1], alphas=[1.0])
     b = _equalise(tiny, layers=[1], alphas=[1.0])
     pd.testing.assert_frame_equal(a, b)
+
+
+def test_equalise_at_the_top_state_cannot_reach_the_readout(tiny):
+    """Structural zero, and why the Qwen double-final-norm bug cannot bite here.
+
+    The edit touches candidate positions only, and nothing after the last block
+    mixes positions (the final norm and the unembedding are per-token). So at
+    the top state, which stands for the last block's output, even alpha = 1
+    must leave the
+    logit difference at p_read exactly where it was, whichever module the top
+    index is routed to. A nonzero top-layer effect in a real run means the
+    write leaked into the readout position and the run is broken."""
+    import torch
+    from codenames.causal.patch import _final_norm
+
+    model, _ = tiny
+    top = int(model.config.num_hidden_layers)      # index of the post-norm state
+    norm = _final_norm(model)
+    original = norm.weight.detach().clone()
+    try:
+        with torch.no_grad():
+            norm.weight.copy_(original * 2.5 + 0.7)   # decisively non-idempotent
+        out = _equalise(tiny, layers=[top], alphas=[1.0])
+    finally:
+        with torch.no_grad():
+            norm.weight.copy_(original)
+    assert set(out["layer"]) == {top}
+    finite = out[np.isfinite(out["ld_clean"]) & np.isfinite(out["ld_intervened"])]
+    assert not finite.empty
+    np.testing.assert_allclose(
+        finite["ld_intervened"].to_numpy(), finite["ld_clean"].to_numpy(), atol=1e-4)
+
+
+def test_equalise_runs_under_the_qwen_chat_template(tiny):
+    """The stage is exercised with the raw template above; Qwen runs ChatML,
+    whose role tokens shift every span. Spans must still be found and the
+    imposed geometry must still be exact."""
+    out = run_equalise_stage_chatml(tiny)
+    primary = out[(out["arm"] == "equalise") & (out["alpha"] == 1.0)]
+    assert not primary.empty
+    np.testing.assert_allclose(
+        primary["cos_target_after"].to_numpy(),
+        primary["cos_pool_mean_before"].to_numpy(), atol=1e-6)
+
+
+def run_equalise_stage_chatml(tiny):
+    from codenames.causal.stages import run_equalise_stage
+    common = {**_common(tiny), "chat_template_strategy": "chatml"}
+    return run_equalise_stage(**common, layers=[1], alphas=[1.0])
