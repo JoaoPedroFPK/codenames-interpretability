@@ -14,7 +14,8 @@ Stage order, and the gate between them::
 import dataclasses
 import json
 import os
-from typing import Dict, List, Optional
+import re
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -27,6 +28,87 @@ _PREFIXES = {"mistral": "mistral", "qwen": "qwen", "qwen_random": "random_qwen",
 
 def _prefix(model: str) -> str:
     return _PREFIXES[model]
+
+
+# Output suffixes end up in file names on a Drive mount: keep them to a
+# conservative character set (no path separators, no spaces).
+_SUFFIX_RE = re.compile(r"^[A-Za-z0-9.-]+(?:_[A-Za-z0-9.-]+)*$")
+
+
+def _number_tag(x: float) -> str:
+    """``0.25`` -> ``0.25``, ``-8.0`` -> ``m8``: a sign that survives a filename."""
+    return f"{float(x):g}".replace("-", "m")
+
+
+def _parse_alphas(spec: str) -> List[float]:
+    return [float(a) for a in str(spec).split(",") if a.strip()]
+
+
+def _layer_tag(spec: str) -> str:
+    """``all`` -> ``Lall``; ``23,5,5`` -> ``L5-23`` (sorted, deduplicated)."""
+    if str(spec).strip().lower() == "all":
+        return "Lall"
+    wanted = sorted({int(x) for x in str(spec).split(",") if x.strip()})
+    return "L" + "-".join(_number_tag(x) for x in wanted)
+
+
+def default_steer_suffix(args) -> str:
+    """The tag a ``causal-steer`` run gets when ``--output-suffix`` is not given.
+
+    It encodes everything that distinguishes one steer job from another on the
+    same model and condition, so two jobs can only share a file if they asked
+    for the same thing. Before this existed every run wrote one fixed name, and
+    the T3d dose job silently replaced the 33-layer sweep.
+    """
+    alphas = _parse_alphas(getattr(args, "alphas", ""))
+    if getattr(args, "intervention", "additive") == "equalise":
+        alpha_tag = "a" + "-".join(_number_tag(a) for a in (alphas or [1.0]))
+        return f"{_layer_tag(getattr(args, 'layers', 'all'))}_{alpha_tag}"
+    alpha_tag = "a" + "-".join(_number_tag(a) for a in alphas)
+    layer = getattr(args, "layer", None)
+    layer_tag = "Lnone" if layer is None else f"L{int(layer)}"
+    return (f"{layer_tag}_{getattr(args, 'direction', 'lens')}_"
+            f"{getattr(args, 'sites', 'from_hint')}_{alpha_tag}")
+
+
+def steer_output_path(args) -> str:
+    """Where ``causal-steer`` writes, with the run's suffix in the name.
+
+    ``{prefix}_causal_equalise_{suffix}_{condition}.parquet`` (or
+    ``_causal_steer_..._.csv`` for the additive mode). An explicit empty suffix
+    gives the untagged legacy name, which is what the first Mistral T3d dose run
+    wrote (``mistral_causal_equalise_no_social.parquet``); the recovered sweep
+    is the same scheme with suffix ``sweep``.
+    """
+    prefix = _prefix(args.model)
+    condition = getattr(args, "condition", "no_social")
+    suffix = getattr(args, "output_suffix", None)
+    if suffix is None:
+        suffix = default_steer_suffix(args)
+    suffix = str(suffix).strip()
+    if suffix and not _SUFFIX_RE.match(suffix):
+        raise SystemExit(
+            f"--output-suffix {suffix!r}: use letters, digits, '.', '-' and "
+            "single '_' separators only")
+    tag = f"{suffix}_" if suffix else ""
+    if getattr(args, "intervention", "additive") == "equalise":
+        name = f"{prefix}_causal_equalise_{tag}{condition}.parquet"
+    else:
+        name = f"{prefix}_causal_steer_{tag}{condition}.csv"
+    return os.path.join(args.output_dir, name)
+
+
+def _refuse_to_overwrite(path: str, args) -> None:
+    """Fail before the model loads if the output already exists.
+
+    ``causal-steer`` has no checkpoint to resume from, so an existing file is
+    either a finished run (keep it) or a collision (the bug this guards). Only
+    an explicit ``--overwrite`` replaces it.
+    """
+    if os.path.exists(path) and not getattr(args, "overwrite", False):
+        raise SystemExit(
+            f"refusing to overwrite {path}: pass --output-suffix to name this "
+            "run differently, or --overwrite to replace it")
 
 
 def _paths(args) -> Dict[str, str]:
@@ -52,9 +134,6 @@ def _paths(args) -> Dict[str, str]:
             base, f"{prefix}_causal_nulls_{scheme}_{condition}{dsuf}.parquet"),
         "grid_claims": os.path.join(
             base, f"{prefix}_causal_grid_claims_{scheme}_{condition}{dsuf}.csv"),
-        "steer": os.path.join(base, f"{prefix}_causal_steer_{condition}.csv"),
-        "equalise": os.path.join(
-            base, f"{prefix}_causal_equalise_{condition}.parquet"),
         "pilot": os.path.join(base, f"{prefix}_causal_pilot_{condition}.csv"),
         "claims": os.path.join(base, f"{prefix}_causal_claims_{condition}.csv"),
         "figures": os.path.join(base, "figures"),
@@ -278,16 +357,27 @@ def cmd_steer(args) -> int:
     """
     from .stages import run_equalise_stage, run_steer_stage
 
+    equalise = getattr(args, "intervention", "additive") == "equalise"
+    if not equalise and args.layer is None:
+        raise SystemExit("--layer is required for --intervention additive")
     paths = _paths(args)
     os.makedirs(paths["base"], exist_ok=True)
+    out_path = steer_output_path(args)
+    _refuse_to_overwrite(out_path, args)
+    alphas = tuple(_parse_alphas(args.alphas))
     model, tokenizer, meta = _load_model(args.model)
     df = _sample(args.dataset, args.sample_size, args.seed,
                  exclude_pilot_n=getattr(args, "pilot_n", 0))
-    alphas = tuple(float(a) for a in str(args.alphas).split(",") if a.strip())
 
-    if getattr(args, "intervention", "additive") == "equalise":
+    if equalise:
         n_states = int(getattr(model.config, "num_hidden_layers", 0)) + 1
         layers = _requested_layers(getattr(args, "layers", "all"), n_states)
+        if not layers:
+            raise SystemExit(
+                f"--layers {args.layers!r}: none of these exist on {args.model} "
+                f"(hidden-state indices 0..{n_states - 1})")
+        print(f"  equalise at layers {layers} of 0..{n_states - 1}, "
+              f"alphas {list(alphas or (1.0,))} -> {out_path}")
         out = run_equalise_stage(
             model=model, tokenizer=tokenizer, df_sample=df,
             chat_template_strategy=meta["chat_template_strategy"],
@@ -295,15 +385,12 @@ def cmd_steer(args) -> int:
             alphas=alphas or (1.0,),
             generation_csv=_generation_csv(args, paths),
         )
-        out.to_parquet(paths["equalise"], index=False)
+        out.to_parquet(out_path, index=False)
         summary = (out[out["arm"] == "equalise"]
                    .groupby("layer")["ld_intervened"].mean().round(3))
-        print(f"  {len(out)} rows over {len(layers)} layers -> {paths['equalise']}")
+        print(f"  {len(out)} rows over {len(layers)} layers -> {out_path}")
         print(f"  mean LD after the primary arm, by layer:\n{summary.to_string()}")
         return 0
-
-    if args.layer is None:
-        raise SystemExit("--layer is required for --intervention additive")
 
     out = run_steer_stage(
         model=model, tokenizer=tokenizer, df_sample=df,
@@ -311,9 +398,9 @@ def cmd_steer(args) -> int:
         mode=args.condition, seed=args.seed, layer=args.layer,
         alphas=alphas, sites=args.sites,
     )
-    out.to_csv(paths["steer"], index=False)
+    out.to_csv(out_path, index=False)
     by_arm = out.groupby("arm")["changed"].mean().round(3).to_dict()
-    print(f"  {len(out)} generations -> {paths['steer']}")
+    print(f"  {len(out)} generations -> {out_path}")
     print(f"  change rate by arm: {by_arm}")
     return 0
 

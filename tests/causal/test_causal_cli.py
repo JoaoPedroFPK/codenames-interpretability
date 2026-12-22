@@ -209,3 +209,110 @@ def test_layer_sweep_spec_is_bounded_by_the_models_depth():
     # a layer the model does not have is dropped, not silently clamped onto
     # another layer, which would mislabel the depth axis
     assert _requested_layers("5,99,-1", 33) == [5]
+
+
+# --- causal-steer output names: one run, one file ---------------------------
+# The T3d dose job (L5/L23, four alphas) wrote the same file as the 33-layer
+# sweep and replaced it; the sweep had to be recovered from Drive history.
+
+def _steer_args(*extra):
+    return build_parser().parse_args(
+        ["causal-steer", "--model", "mistral", "--output-dir", "/tmp/x",
+         "--dataset", "/tmp/d.csv", "--intervention", "equalise", *extra])
+
+
+def _name(args):
+    import os
+    from codenames.causal.runner import steer_output_path
+    return os.path.basename(steer_output_path(args))
+
+
+def test_sweep_and_dose_runs_get_different_default_names():
+    sweep = _steer_args("--layers", "all", "--alphas", "1")
+    dose = _steer_args("--layers", "5,23", "--alphas", "0.25,0.5,0.75,1")
+    assert _name(sweep) != _name(dose)
+    assert _name(sweep) == "mistral_causal_equalise_Lall_a1_no_social.parquet"
+    assert _name(dose) == (
+        "mistral_causal_equalise_L5-23_a0.25-0.5-0.75-1_no_social.parquet")
+
+
+def test_default_name_ignores_layer_order_and_duplicates():
+    a = _steer_args("--layers", "23,5,5", "--alphas", "0,1")
+    b = _steer_args("--layers", "5,23", "--alphas", "0,1")
+    assert _name(a) == _name(b)
+
+
+def test_explicit_suffixes_reproduce_the_existing_mistral_files():
+    """Downstream analysis already reads these two names; the new scheme must be
+    able to produce both of them."""
+    sweep = _steer_args("--layers", "all", "--alphas", "1", "--output-suffix", "sweep")
+    dose = _steer_args("--layers", "5,23", "--alphas", "0.25,0.5,0.75,1",
+                       "--output-suffix", "")
+    assert _name(sweep) == "mistral_causal_equalise_sweep_no_social.parquet"
+    assert _name(dose) == "mistral_causal_equalise_no_social.parquet"
+
+
+def test_condition_stays_the_last_name_component():
+    gate = _steer_args("--condition", "with_social", "--output-suffix", "gate")
+    assert _name(gate) == "mistral_causal_equalise_gate_with_social.parquet"
+
+
+def test_additive_steer_names_encode_layer_direction_and_sites():
+    def additive(*extra):
+        return build_parser().parse_args(
+            ["causal-steer", "--model", "qwen", "--output-dir", "/tmp/x",
+             "--dataset", "/tmp/d.csv", *extra])
+    a = additive("--layer", "5", "--alphas=-1,1")
+    b = additive("--layer", "22", "--alphas=-1,1")
+    c = additive("--layer", "5", "--alphas=-1,1", "--sites", "hint_only")
+    assert len({_name(a), _name(b), _name(c)}) == 3
+    assert _name(a) == "qwen_causal_steer_L5_lens_from_hint_am1-1_no_social.csv"
+
+
+@pytest.mark.parametrize("bad", ["../escape", "a b", "x/y", "__", "_lead"])
+def test_unsafe_suffixes_are_rejected(bad):
+    with pytest.raises(SystemExit):
+        _name(_steer_args("--output-suffix", bad))
+
+
+def test_steer_refuses_to_overwrite_before_loading_the_model(tmp_path, monkeypatch):
+    from codenames.causal import runner
+
+    args = build_parser().parse_args(
+        ["causal-steer", "--model", "qwen", "--output-dir", str(tmp_path),
+         "--dataset", "/tmp/d.csv", "--intervention", "equalise",
+         "--layers", "9,22", "--alphas", "1"])
+    existing = tmp_path / "qwen_causal_equalise_L9-22_a1_no_social.parquet"
+    existing.write_bytes(b"finished run")
+
+    def _no_model(_key):
+        raise AssertionError("the model must not load when the output exists")
+    monkeypatch.setattr(runner, "_load_model", _no_model)
+
+    with pytest.raises(SystemExit, match="refusing to overwrite"):
+        runner.cmd_steer(args)
+    assert existing.read_bytes() == b"finished run"
+
+
+def test_overwrite_flag_lets_the_run_proceed(tmp_path, monkeypatch):
+    from codenames.causal import runner
+
+    args = build_parser().parse_args(
+        ["causal-steer", "--model", "qwen", "--output-dir", str(tmp_path),
+         "--dataset", "/tmp/d.csv", "--intervention", "equalise",
+         "--layers", "9,22", "--alphas", "1", "--overwrite"])
+    (tmp_path / "qwen_causal_equalise_L9-22_a1_no_social.parquet").write_bytes(b"x")
+
+    class _Reached(Exception):
+        pass
+
+    def _load(_key):
+        raise _Reached
+    monkeypatch.setattr(runner, "_load_model", _load)
+    with pytest.raises(_Reached):
+        runner.cmd_steer(args)
+
+
+def test_steer_defaults_do_not_overwrite():
+    assert _steer_args().overwrite is False
+    assert _steer_args().output_suffix is None

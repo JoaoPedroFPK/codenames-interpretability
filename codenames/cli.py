@@ -1870,6 +1870,16 @@ def _make_causal_steer_parser(sp) -> argparse.ArgumentParser:
                    help="Size of the seeded pilot draw to EXCLUDE from this "
                         "confirmatory sample (spec §12.5). Pass 0 only for "
                         "smoke runs on tiny datasets.")
+    p.add_argument("--output-suffix", default=None,
+                   help="Tag inserted into the output name: "
+                        "{prefix}_causal_{equalise|steer}_{suffix}_{condition}. "
+                        "Default encodes the run (layers and alphas, plus "
+                        "direction and sites for additive), so jobs with "
+                        "different settings never write the same file. Pass "
+                        "an empty string for the untagged legacy name.")
+    p.add_argument("--overwrite", action="store_true",
+                   help="Replace an existing output file. Without it the "
+                        "command refuses to start when its output exists.")
     return p
 
 
