@@ -276,9 +276,13 @@ codenames-experiment job-sync   --models mistral --skip-vectors
 ```
 
 Only whitelisted subcommands may be executed by a runner (`run`, `lens-extract`,
-`lens-tune`, `doctor`, `sanity`, `preflight`, `validate`, `compare`): the queue
-is a folder in a personal Drive, and must not become a general remote-execution
-channel into it. Nothing is run through a shell.
+`lens-tune`, `doctor`, `sanity`, `preflight`, `validate`, `compare`, and the GPU
+stages of the causal tier: `causal-extract`, `causal-scan`, `causal-patch`,
+`causal-steer`, `causal-pilot`): the queue is a folder in a personal Drive, and
+must not become a general remote-execution channel into it. Nothing is run
+through a shell. The list lives in `codenames/remote/protocol.py`
+(`ALLOWED_SUBCOMMANDS`); offline steps such as `lens-apply`, `lens-analyze`,
+`causal-analyze` and `aggregate` are deliberately absent and run locally.
 
 `job-sync` mirrors `<prefix>_outputs/` from Drive into `output/`, skipping files
 whose checksums already match. `--skip-vectors` omits the multi-GB `.npz`/`.npy`
