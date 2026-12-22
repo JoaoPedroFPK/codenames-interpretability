@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 from pathlib import Path
 from typing import Dict, Optional, Sequence
 
@@ -35,6 +36,10 @@ from .figures import (
 
 DECODERS: Sequence[str] = ("mistral", "qwen")
 DECODER_NULL = "random_qwen"
+# Decoders the patching experiments were run on. --fig triangulation refuses
+# to draw one of these without its patch curves (it used to fall back to the
+# two correlational curves silently).
+PATCHED_DECODERS: Sequence[str] = ("mistral", "qwen")
 
 
 # ---------------------------------------------------------------------------
@@ -440,8 +445,8 @@ def fig_causal(per_model: Dict[str, tuple], conc_by_layer: pd.DataFrame,
         ax_h.set_xticklabels([pretty.get(ROLES[i], ROLES[i]) for i in shown],
                              fontsize=5, rotation=90)
         ax_h.set_ylabel("Layer")
-        ax_h.set_title("attribution scan (screening)", fontsize=6, pad=2, loc="right")
-        cb = fig.colorbar(im, ax=ax_h, fraction=0.05, pad=0.02)
+        ax_h.set_title(f"{s['label']}: attribution scan (screening)", fontsize=6, pad=2, loc="right")
+        cb = ax_h.figure.colorbar(im, ax=ax_h, fraction=0.05, pad=0.02)
         cb.ax.tick_params(labelsize=5)
         cb.set_label(f"first-order score (clipped at {scan_clip:g})", fontsize=5.5)
         _letter(ax_h, next(letters))
@@ -463,9 +468,12 @@ def fig_causal(per_model: Dict[str, tuple], conc_by_layer: pd.DataFrame,
                                   va="bottom", color="#666666")
         if m in emergence:
             ax_c.axvline(emergence[m], color=s["color"], lw=0.7, ls="-.", zorder=1)
-            ax_c.annotate(f"lens emergence L{emergence[m]}", (emergence[m], -0.02),
-                          xytext=(3, 0), textcoords="offset points", fontsize=5,
-                          color=s["color"], ha="left", va="bottom")
+            # vertical, just right of the line at mid-height: the band the
+            # curves leave clear in both decoders (bottom-right label was
+            # hidden under the inert curves or clipped at the axis edge)
+            ax_c.annotate(f"lens emergence L{emergence[m]}", (emergence[m], 0.43),
+                          xytext=(2, 0), textcoords="offset points", fontsize=5,
+                          color=s["color"], ha="left", va="center", rotation=90)
         skip = redundant_roles(cur) if m in grids else set()
         for role, st in ROLE_STYLE.items():
             c = cur[cur["role"] == role]
@@ -492,7 +500,7 @@ def fig_causal(per_model: Dict[str, tuple], conc_by_layer: pd.DataFrame,
                         else "Normalised patch effect $e$")
         ax_c.set_ylim(-0.1, 1.1)
         ax_c.set_xlim(-0.5, int(cur["layer"].max()) + 0.5)
-        what = "necessity (corrupt$\\to$clean)" if direction == "noise" else "real patches"
+        what = "necessity" if direction == "noise" else "real patches"
         title = (f"{what}, every role at every layer" if m in grids
                  else "real patches at the top-scan site per layer")
         ax_c.set_title(f"{s['label']}: {title}", fontsize=6, pad=2, loc="right")
@@ -507,7 +515,8 @@ def fig_causal(per_model: Dict[str, tuple], conc_by_layer: pd.DataFrame,
         for h, lab in zip(*row[1].get_legend_handles_labels()):
             if lab not in seen:
                 seen.add(lab); handles.append(h)
-    _top_legend(fig, handles, ncol=4)
+    if layout != "scan":       # the scan-only figure draws no curves
+        _top_legend(fig, handles, ncol=4)
     if layout != "both":
         for d in dummy:
             plt.close(d.figure)
@@ -517,7 +526,8 @@ def fig_causal(per_model: Dict[str, tuple], conc_by_layer: pd.DataFrame,
         if layout == "curves":
             for ax in axes[1:, 1]:
                 ax.set_ylabel("")
-    fig.tight_layout(rect=(0, 0, 1, 0.93 if layout == "both" and n > 1 else 0.86))
+    top = 0.93 if layout == "both" and n > 1 else (0.97 if layout == "scan" else 0.86)
+    fig.tight_layout(rect=(0, 0, 1, top))
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, bbox_inches="tight")
@@ -541,6 +551,7 @@ def fig_triangulation(conc_by_layer: pd.DataFrame, lens_curves: pd.DataFrame,
     output are annotated from g(l). Models without patching data show the two
     correlational curves only.
     """
+    import matplotlib.patheffects as _pe
     plt = _paper_fig((PAPER_W, 2.15))
     fig, axes = plt.subplots(1, len(models), figsize=(PAPER_W, 2.15), sharey=True)
     axes = np.atleast_1d(axes)
@@ -561,7 +572,8 @@ def fig_triangulation(conc_by_layer: pd.DataFrame, lens_curves: pd.DataFrame,
                     continue
                 ax.annotate(name, (gx[i], gy[i]), xytext=(0, 6),
                             textcoords="offset points", ha="center", va="bottom",
-                            fontsize=5.2, color="#666666", zorder=6)
+                            fontsize=5.2, color="#666666", zorder=6,
+                            path_effects=[_pe.withStroke(linewidth=1.6, foreground="white")])
                 ax.plot([gx[i]], [gy[i]], marker="v", markersize=3.5, color="#9a9a9a",
                         markeredgecolor="white", markeredgewidth=0.4, zorder=4)
         null = lens_curves[(lens_curves["model"] == null_model) & (lens_curves["lens"] == "raw")]
@@ -661,6 +673,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="--fig causal: ignore the role x layer grid even if present")
     ap.add_argument("--grid-direction", default="denoise", choices=("denoise", "noise"),
                     help="--fig causal: which grid to draw (sufficiency / necessity)")
+    ap.add_argument("--allow-no-patching", action="store_true",
+                    help="--fig triangulation: draw a patched decoder (mistral, qwen) even if its "
+                         "patching table is missing (default: refuse)")
     a = ap.parse_args(argv)
     if a.fig == "geometry":
         out = fig_geometry(
@@ -700,7 +715,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                          grids=grids, direction=a.grid_direction, layout=a.layout)
         print(f"wrote {out}")
     elif a.fig == "triangulation":
-        effects = {}
+        effects, absent = {}, []
         for m in a.models.split(","):
             base = os.path.join("output", f"{m}_outputs")
             grid_pq = os.path.join(base, f"{m}_causal_effects_grid_counterfactual_{a.condition}.parquet")
@@ -709,6 +724,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 effects[m] = pd.read_parquet(grid_pq)
             elif os.path.exists(pq):
                 effects[m] = pd.read_parquet(pq)
+            else:
+                absent.append((m, f"{grid_pq} or {pq}"))
+        for m, paths in absent:
+            print(f"WARNING: no patching table for {m} ({paths}); "
+                  f"its panel shows the cosine and lens curves only", file=sys.stderr)
+        required_missing = [m for m, _ in absent if m in PATCHED_DECODERS]
+        if required_missing and not a.allow_no_patching:
+            raise SystemExit(f"--fig triangulation: patching results missing for "
+                             f"{', '.join(required_missing)}; sync output/ or pass "
+                             f"--allow-no-patching to draw without the patch curves")
         out = fig_triangulation(
             _read(os.path.join(a.analysis_dir, "analysis_concordance_by_layer.csv")),
             _read(os.path.join(a.lens_dir, f"lens_curves_answer_{a.condition}.csv")),
