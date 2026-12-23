@@ -499,6 +499,7 @@ def run_equalise_stage(
     *, model, tokenizer, df_sample, chat_template_strategy, mode, seed,
     layers: Sequence[int], alphas: Sequence[float] = (1.0,),
     device: Optional[str] = None, generation_csv: Optional[str] = None,
+    cumulative: bool = False,
 ) -> pd.DataFrame:
     """Rotate the candidate states until the hint points at none of them (§5C).
 
@@ -524,6 +525,21 @@ def run_equalise_stage(
     Per-turn ``ld_clean``, ``ld_corrupt`` and ``ld_intervened`` are all stored,
     so the effect can be estimated as a ratio of sums rather than only as a mean
     of per-turn ratios.
+
+    ``cumulative=True`` answers the objection that a one-layer rotation is
+    read around: positions downstream of the candidates (question, scaffold,
+    ``p_read``) have already attended to the UNROTATED candidates at every
+    layer below ``l``. Each requested layer becomes a start layer and the arm
+    is re-imposed at every block output from ``l`` to the last block, each
+    time on the states as they arrive (already modified upstream); ``--layers
+    0`` is then the intervention at every layer at once. ``layer_last`` names
+    the last hooked index. The ``cos_*_after`` columns stay the start
+    layer's.
+
+    Every row also carries the persistence columns of ``_persistence``: the
+    hint-to-candidate geometry at l+1, l+2, l+4 and the top state in the
+    intervened run, beside the clean run's at the same depth, so a single-layer
+    run shows whether the equalised cosines stay equalised.
     """
     import torch
 
@@ -559,6 +575,8 @@ def run_equalise_stage(
             continue
 
         inputs = tokenizer(clean_text, return_tensors="pt").to(ctx.device)
+        target, donor = str(pair.clean_target), str(pair.donor_target)
+        top = len(cache) - 1
         for layer in layers:
             if layer >= len(cache):
                 continue
@@ -567,39 +585,43 @@ def run_equalise_stage(
             candidates = _pooled_spans(hidden, spans)
             before = cosine_to(candidates, hint_vec)
             pool_mean = float(np.mean(list(before.values())))
-            target, donor = str(pair.clean_target), str(pair.donor_target)
             if target not in candidates or donor not in candidates:
                 continue
+            # Cumulative: the same arm re-imposed at every block output from
+            # `layer` up to the last one, on the states as they arrive there.
+            hooked = (list(range(layer, max(layer + 1, top))) if cumulative
+                      else [layer])
 
             for alpha in alphas:
-                primary = equalise_cosines(candidates, hint_vec, alpha=float(alpha))
-                arms = {
-                    "equalise": primary,
-                    "hold_target": equalise_cosines(candidates, hint_vec,
-                                                    alpha=float(alpha), hold=(target,)),
-                    "swap": swap_cosines(candidates, hint_vec, target, donor,
-                                         alpha=float(alpha)),
-                    "displacement": displacement_matched_rotation(
-                        candidates, hint_vec, reference=primary, seed=seed,
-                        order=sorted(candidates)),
-                }
+                arms = {arm: _arm_vectors(arm, candidates, hint_vec, alpha=float(alpha),
+                                          target=target, donor=donor, seed=seed)
+                        for arm in EQUALISE_ARMS}
                 for arm in EQUALISE_ARMS:
                     positions, values = _rotated_sites(hidden, spans, arms[arm])
                     if not positions:
                         continue
-                    module = module_for_layer(model, decoder_layers, layer,
-                                              len(cache) - 1)
-                    handle = module.register_forward_hook(
-                        patch_hook(positions, torch.stack(values).to(hidden.dtype)))
+                    handles = []
                     try:
+                        for j in hooked:
+                            module = module_for_layer(model, decoder_layers, j, top)
+                            if cumulative:
+                                hook = _geometry_hook(
+                                    spans, hint_span, arm, alpha=float(alpha),
+                                    target=target, donor=donor, seed=seed)
+                            else:
+                                hook = patch_hook(positions,
+                                                  torch.stack(values).to(hidden.dtype))
+                            handles.append(module.register_forward_hook(hook))
                         with torch.no_grad():
-                            out = model(**inputs)
+                            out = model(**inputs, output_hidden_states=True)
                         logits = out.logits[0, p_read].detach().float().cpu().numpy()
+                        states = out.hidden_states
                     finally:
-                        handle.remove()
+                        for handle in handles:
+                            handle.remove()
                     new_vectors = arms[arm]
                     after = cosine_to(new_vectors, hint_vec)
-                    rows.append({
+                    row = {
                         "row_id": int(pair.row_id), "layer": int(layer),
                         "arm": arm, "alpha": float(alpha),
                         "n_candidates": len(candidates),
@@ -611,5 +633,96 @@ def run_equalise_stage(
                         "cos_donor_before": before[donor],
                         "cos_donor_after": after[donor],
                         "cos_pool_mean_before": pool_mean,
-                    })
+                        "cumulative": bool(cumulative),
+                        "layer_last": int(hooked[-1]),
+                    }
+                    row.update(_persistence(states, cache, layer, hint_span, spans,
+                                            target, donor))
+                    rows.append(row)
     return pd.DataFrame(rows)
+
+
+# Downstream horizons for the persistence columns: does an equalised geometry
+# at layer l survive the blocks after it, or do they rebuild the advantage?
+PERSISTENCE_OFFSETS = (1, 2, 4)
+
+
+def _geometry_summary(hidden, hint_span, spans, target, donor) -> Dict[str, float]:
+    hint_vec = hidden[hint_span[0]:hint_span[1]].mean(0).double().cpu().numpy()
+    cos = cosine_to(_pooled_spans(hidden, spans), hint_vec)
+    values = np.array(list(cos.values()), dtype=float)
+    others = [c for w, c in cos.items() if w != target]
+    return {"cos_target": float(cos[target]), "cos_donor": float(cos[donor]),
+            "cos_pool_mean": float(values.mean()), "cos_spread": float(values.std()),
+            "target_top1": bool(cos[target] > max(others)) if others else True}
+
+
+def _persistence(states, cache, layer: int, hint_span, spans, target, donor):
+    """Hint-to-candidate cosines downstream of the intervention, and the clean
+    run's at the same depth: ``{name}_{h}`` and ``{name}_{h}_clean`` for
+    ``h`` in ``p1, p2, p4`` (layer + 1, 2, 4) and ``final`` (the top state),
+    plus ``persist_{h}_layer``. Horizons past the top are NaN."""
+    top = len(cache) - 1
+    horizons = [(f"p{d}", layer + d) for d in PERSISTENCE_OFFSETS] + [("final", top)]
+    out: Dict[str, object] = {}
+    names = ("cos_target", "cos_donor", "cos_pool_mean", "cos_spread", "target_top1")
+    for key, j in horizons:
+        if j > top:
+            out[f"persist_{key}_layer"] = np.nan
+            for name in names:
+                out[f"{name}_{key}"] = np.nan
+                out[f"{name}_{key}_clean"] = np.nan
+            continue
+        out[f"persist_{key}_layer"] = int(j)
+        for suffix, source in (("", states[j][0]), ("_clean", cache[j][0])):
+            for name, value in _geometry_summary(source, hint_span, spans,
+                                                 target, donor).items():
+                out[f"{name}_{key}{suffix}"] = value
+    return out
+
+
+def _arm_vectors(arm: str, candidates, hint_vec, *, alpha: float, target: str,
+                 donor: str, seed: int):
+    """The new pooled candidate vectors one arm asks for, given the current ones.
+
+    The displacement control is computed against the primary arm on the SAME
+    states, so in the cumulative mode it stays matched layer by layer.
+    """
+    if arm == "equalise":
+        return equalise_cosines(candidates, hint_vec, alpha=alpha)
+    if arm == "hold_target":
+        return equalise_cosines(candidates, hint_vec, alpha=alpha, hold=(target,))
+    if arm == "swap":
+        return swap_cosines(candidates, hint_vec, target, donor, alpha=alpha)
+    if arm == "displacement":
+        primary = equalise_cosines(candidates, hint_vec, alpha=alpha)
+        return displacement_matched_rotation(candidates, hint_vec, reference=primary,
+                                             seed=seed, order=sorted(candidates))
+    raise ValueError(f"unknown equalise arm {arm!r}")
+
+
+def _geometry_hook(spans, hint_span, arm: str, *, alpha: float, target: str,
+                   donor: str, seed: int):
+    """Forward hook that re-imposes ``arm`` on the states the module emits.
+
+    Unlike ``patch_hook`` it writes no precomputed values: it pools the
+    current (possibly already intervened) candidate and hint states, asks the
+    arm for the new geometry, and moves every token of each span by its span's
+    displacement, exactly as ``_rotated_sites`` does for a single layer.
+    """
+    import torch
+
+    def hook(_module, _inputs, output):
+        is_tuple = isinstance(output, tuple)
+        hidden = output[0] if is_tuple else output
+        current = hidden[0]
+        hint_vec = current[hint_span[0]:hint_span[1]].mean(0).double().cpu().numpy()
+        candidates = _pooled_spans(current, spans)
+        if target in candidates and donor in candidates:
+            new = _arm_vectors(arm, candidates, hint_vec, alpha=alpha, target=target,
+                               donor=donor, seed=seed)
+            positions, values = _rotated_sites(current, spans, new)
+            for position, value in zip(positions, values):
+                hidden[:, position, :] = value.to(hidden.dtype)
+        return (hidden,) + tuple(output[1:]) if is_tuple else hidden
+    return hook

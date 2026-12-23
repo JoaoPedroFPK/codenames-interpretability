@@ -1812,7 +1812,7 @@ def _make_causal_patch_parser(sp) -> argparse.ArgumentParser:
                    help="--grid only: comma list of roles, or 'all' = "
                         "hint,cand_target,cand_donor,final,generation,p_read,"
                         "scaffold, or 'untested' = post_hint,list_scaffold,"
-                        "cand_other,question,list_end,question_tail (the "
+                        "cand_other,question,list_end,question_tail,cand_all (the "
                         "prompt positions 'all' leaves out; prefix is a no-op "
                         "under causal masking).")
     p.add_argument("--layers", default="all",
@@ -1899,6 +1899,12 @@ def _make_causal_steer_parser(sp) -> argparse.ArgumentParser:
     p.add_argument("--overwrite", action="store_true",
                    help="Replace an existing output file. Without it the "
                         "command refuses to start when its output exists.")
+    p.add_argument("--cumulative", action="store_true",
+                   help="--intervention equalise only: each --layers entry is a "
+                        "START layer; every arm is re-imposed at every block "
+                        "output from it to the last block in one forward pass, "
+                        "on the already-modified states. --layers 0 = every "
+                        "layer at once. Default names get a _cum tag.")
     return p
 
 

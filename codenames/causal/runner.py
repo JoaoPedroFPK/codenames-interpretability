@@ -63,7 +63,8 @@ def default_steer_suffix(args) -> str:
     alphas = _parse_alphas(getattr(args, "alphas", ""))
     if getattr(args, "intervention", "additive") == "equalise":
         alpha_tag = "a" + "-".join(_number_tag(a) for a in (alphas or [1.0]))
-        return f"{_layer_tag(getattr(args, 'layers', 'all'))}_{alpha_tag}"
+        cum = "_cum" if getattr(args, "cumulative", False) else ""
+        return f"{_layer_tag(getattr(args, 'layers', 'all'))}_{alpha_tag}{cum}"
     alpha_tag = "a" + "-".join(_number_tag(a) for a in alphas)
     layer = getattr(args, "layer", None)
     layer_tag = "Lnone" if layer is None else f"L{int(layer)}"
@@ -409,7 +410,9 @@ def cmd_steer(args) -> int:
             raise SystemExit(
                 f"--layers {args.layers!r}: none of these exist on {args.model} "
                 f"(hidden-state indices 0..{n_states - 1})")
-        print(f"  equalise at layers {layers} of 0..{n_states - 1}, "
+        mode = ("cumulative from each start layer to the last block"
+                if getattr(args, "cumulative", False) else "single layer")
+        print(f"  equalise ({mode}) at layers {layers} of 0..{n_states - 1}, "
               f"alphas {list(alphas or (1.0,))} -> {out_path}")
         out = run_equalise_stage(
             model=model, tokenizer=tokenizer, df_sample=df,
@@ -417,6 +420,7 @@ def cmd_steer(args) -> int:
             mode=args.condition, seed=args.seed, layers=layers,
             alphas=alphas or (1.0,),
             generation_csv=_generation_csv(args, paths),
+            cumulative=bool(getattr(args, "cumulative", False)),
         )
         out.to_parquet(out_path, index=False)
         summary = (out[out["arm"] == "equalise"]

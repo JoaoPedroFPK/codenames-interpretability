@@ -78,7 +78,7 @@ def _frame_or(df):
 def test_roles_all_is_the_pre_registered_grid_set():
     assert parse_roles("all") == GRID_ROLES
     assert set(GRID_ROLES) >= {"hint", "cand_target", "cand_donor", "final", "generation"}
-    assert set(DERIVED_ROLES) == {"p_read", "scaffold", "list_end", "question_tail"}
+    assert set(DERIVED_ROLES) == {"p_read", "scaffold", "list_end", "question_tail", "cand_all"}
     # 'all' is the pre-registered set and stays exactly what the original
     # grid ran; the end-of-list roles belong to 'untested'.
     assert GRID_ROLES == ("hint", "cand_target", "cand_donor", "final", "generation",

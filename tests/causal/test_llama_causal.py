@@ -190,3 +190,16 @@ def test_causal_steer_job_on_llama_writes_its_own_file(tiny_llama, tmp_path, mon
     assert set(res["arm"]) == set(EQUALISE_ARMS)
     with pytest.raises(SystemExit, match="refusing to overwrite"):
         runner.cmd_steer(build_parser().parse_args(argv))
+
+
+def test_cumulative_equalise_and_persistence_on_llama_in_bf16(tiny_llama, tmp_path):
+    model, tok = tiny_llama
+    df = _frame()
+    out = run_equalise_stage(
+        model=model, tokenizer=tok, df_sample=df, chat_template_strategy="llama3",
+        mode="no_social", seed=2026, layers=[0, 1], alphas=(1.0,), cumulative=True,
+        generation_csv=_word_first(tmp_path / "g.csv", df))
+    assert set(out["arm"]) == set(EQUALISE_ARMS)
+    assert (out["layer_last"] == 2).all()
+    cols = ["ld_intervened", "cos_target_p1", "cos_target_final", "cos_target_final_clean"]
+    assert np.isfinite(out[cols].to_numpy(dtype=float)).all()

@@ -26,7 +26,8 @@ list (``basis.end_of_list_positions``): ``list_end`` (the token right after
 the last candidate) and ``question_tail`` (the chat template's closing tokens
 before the generating position). ``--roles untested`` is the set the original
 grid never patched: ``post_hint, list_scaffold, cand_other, question`` plus
-these two. ``prefix`` is left out of it on purpose: every prefix token
+these two and ``cand_all`` (every candidate token together, the set the
+equalise intervention rotates: its necessity is that intervention's ceiling). ``prefix`` is left out of it on purpose: every prefix token
 precedes the hint, so under causal masking its states are identical in the
 clean and corrupted runs and patching them is a no-op (e = 0 exactly).
 
@@ -59,7 +60,11 @@ from .patch import layer_window, run_patch_many
 from .positions import readout_index
 from .stages import _Context
 
-DERIVED_ROLES = ("p_read", "scaffold", "list_end", "question_tail")
+DERIVED_ROLES = ("p_read", "scaffold", "list_end", "question_tail", "cand_all")
+# Every candidate token at once (cand_target + cand_donor + cand_other): the
+# positions the equalise intervention rotates, so its necessity is the ceiling
+# that intervention is a share of.
+CANDIDATE_ROLES = ("cand_target", "cand_donor", "cand_other")
 # Derived roles read their positions from basis.end_of_list_positions rather
 # than from the role vector.
 END_OF_LIST_ROLES = ("list_end", "question_tail")
@@ -67,7 +72,7 @@ GRID_ROLES = ("hint", "cand_target", "cand_donor", "final", "generation",
               "p_read", "scaffold")
 # The prompt positions the original grid never patched (``--roles untested``).
 UNTESTED_ROLES = ("post_hint", "list_scaffold", "cand_other", "question",
-                  "list_end", "question_tail")
+                  "list_end", "question_tail", "cand_all")
 # The base roles behind GRID_ROLES. ``--null-exclude-roles grid`` keeps the
 # random-site pool exactly the one the original grid drew from, so a run on
 # other roles is matched against the same null.
@@ -151,6 +156,10 @@ def grid_role_positions(by_role: Dict[str, List[int]], p_read: int,
     for role in roles:
         if role in END_OF_LIST_ROLES:
             positions = [p for p in (end_of_list or {}).get(role, []) if p < p_read]
+            if positions:
+                out[role] = positions
+        elif role == "cand_all":
+            positions = sorted(p for r in CANDIDATE_ROLES for p in by_role.get(r, []))
             if positions:
                 out[role] = positions
         elif role == "p_read":
