@@ -269,6 +269,55 @@ def role_of_each_token(
     return roles
 
 
+def end_of_list_positions(
+    tokenizer, prompt: str, *, hint: str, candidates: Sequence[str],
+) -> Dict[str, List[int]]:
+    """Two finer cuts of the ``question`` role, for the end-of-list question.
+
+    ``role_of_each_token`` labels everything from the end of the last
+    candidate to the token before the generating position ``question``: the
+    newline that closes the list, the question sentence, and the chat
+    template's closing tokens (``[/INST]``, ``<|im_end|>...assistant``,
+    ``<|eot_id|>...<|end_header_id|>``). Work on multiple-choice prompts reads
+    the chosen option off the tokens right after the option list, so those two
+    ends are given their own index sets here. Both are subsets of
+    ``question`` and do not change ``ROLES`` (the scan grid's axis):
+
+    * ``list_end`` -- the single token immediately after the last candidate's
+      span, i.e. the first token once the list has ended. In every tokenizer
+      of the study it is the newline before ``Which``.
+    * ``question_tail`` -- the tokens after the question sentence and before
+      the generating position: the chat template's closing tokens. Empty for
+      the ``raw`` strategy, where the question is the last thing in the prompt.
+
+    Positions are prompt-token indices under the forward pass's own
+    tokenisation, like every other role. The generating position (the last
+    prompt token) belongs to ``final`` and is never included. Keys whose set
+    would be empty are omitted, so the grid records NaN, not a measured zero.
+    """
+    mapping = _offsets(tokenizer, prompt)
+    if mapping is None:
+        return {}
+    n_prompt = len(mapping)
+    chars = _char_spans(prompt, str(hint), [str(c) for c in candidates])
+    cand_ends = [
+        _tokens_for(mapping, span)[1] for key, span in chars.items()
+        if key.startswith("cand:") and _tokens_for(mapping, span)[1] > 0
+    ]
+    out: Dict[str, List[int]] = {}
+    if cand_ends:
+        after = max(cand_ends)
+        if after < n_prompt - 1:
+            out["list_end"] = [int(after)]
+    if "question" in chars:
+        _, q_end = _tokens_for(mapping, chars["question"])
+        if q_end > 0:
+            tail = list(range(int(q_end), n_prompt - 1))
+            if tail:
+                out["question_tail"] = tail
+    return out
+
+
 def role_positions(roles: np.ndarray) -> Dict[str, List[int]]:
     """Token indices per role name; roles absent from this turn are omitted."""
     out: Dict[str, List[int]] = {}

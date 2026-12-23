@@ -111,6 +111,35 @@ def _refuse_to_overwrite(path: str, args) -> None:
             "run differently, or --overwrite to replace it")
 
 
+def grid_suffix(args) -> str:
+    """The ``causal-patch --grid`` run tag; ``""`` is the original grid.
+
+    Only grid commands carry it (``causal-steer``'s ``--output-suffix`` has
+    its own default and its own names), so any other command gets ``""``.
+    """
+    if getattr(args, "command", None) not in ("causal-patch", "causal-analyze"):
+        return ""
+    suffix = str(getattr(args, "output_suffix", None) or "").strip()
+    if suffix and not _SUFFIX_RE.match(suffix):
+        raise SystemExit(
+            f"--output-suffix {suffix!r}: use letters, digits, '.', '-' and "
+            "single '_' separators only")
+    return suffix
+
+
+def _grid_names(base: str, prefix: str, scheme: str, condition: str,
+                dsuf: str, suffix: str) -> Dict[str, str]:
+    tag = f"{suffix}_" if suffix else ""
+    return {
+        "grid": os.path.join(
+            base, f"{prefix}_causal_effects_grid_{scheme}_{tag}{condition}{dsuf}.parquet"),
+        "nulls": os.path.join(
+            base, f"{prefix}_causal_nulls_{scheme}_{tag}{condition}{dsuf}.parquet"),
+        "grid_claims": os.path.join(
+            base, f"{prefix}_causal_grid_claims_{scheme}_{tag}{condition}{dsuf}.csv"),
+    }
+
+
 def _paths(args) -> Dict[str, str]:
     prefix = _prefix(args.model)
     base = args.output_dir
@@ -119,6 +148,9 @@ def _paths(args) -> Dict[str, str]:
     # The necessity direction (corrupt -> clean) gets its own grid files.
     direction = getattr(args, "direction", "denoise") or "denoise"
     dsuf = "" if direction == "denoise" else f"_{direction}"
+    # A suffixed grid run (--output-suffix) writes beside the original grid,
+    # never over it: {prefix}_causal_effects_grid_{scheme}_{suffix}_{condition}.
+    grid_names = _grid_names(base, prefix, scheme, condition, dsuf, grid_suffix(args))
     return {
         "base": base,
         "prefix": prefix,
@@ -128,12 +160,7 @@ def _paths(args) -> Dict[str, str]:
         "scan": os.path.join(base, f"{prefix}_causal_scan_{scheme}_{condition}.npy"),
         "effects": os.path.join(
             base, f"{prefix}_causal_effects_{scheme}_{condition}.parquet"),
-        "grid": os.path.join(
-            base, f"{prefix}_causal_effects_grid_{scheme}_{condition}{dsuf}.parquet"),
-        "nulls": os.path.join(
-            base, f"{prefix}_causal_nulls_{scheme}_{condition}{dsuf}.parquet"),
-        "grid_claims": os.path.join(
-            base, f"{prefix}_causal_grid_claims_{scheme}_{condition}{dsuf}.csv"),
+        **grid_names,
         "pilot": os.path.join(base, f"{prefix}_causal_pilot_{condition}.csv"),
         "claims": os.path.join(base, f"{prefix}_causal_claims_{condition}.csv"),
         "figures": os.path.join(base, "figures"),
@@ -310,11 +337,16 @@ def cmd_patch(args) -> int:
 
 def _cmd_patch_grid(args) -> int:
     """Stage 2 (grid mode): every role at every layer, plus matched nulls."""
-    from .grid import parse_roles, run_grid_stage
+    from .grid import parse_null_exclude, parse_roles, run_grid_stage
 
     paths = _paths(args)
     os.makedirs(paths["base"], exist_ok=True)
     roles = parse_roles(args.roles)
+    null_exclude = parse_null_exclude(getattr(args, "null_exclude_roles", None))
+    # Both files are checked before the model loads: a second grid run without
+    # its own --output-suffix would otherwise replace the original grid.
+    for key in ("grid", "nulls"):
+        _refuse_to_overwrite(paths[key], args)
     model, tokenizer, meta = _load_model(args.model)
     df = _sample(args.dataset, args.sample_size, args.seed,
                  exclude_pilot_n=getattr(args, "pilot_n", 0))
@@ -329,6 +361,7 @@ def _cmd_patch_grid(args) -> int:
         checkpoint_dir=os.path.join(paths["base"], "checkpoints"),
         prefix=paths["prefix"], resume=bool(getattr(args, "resume", False)),
         generation_csv=_generation_csv(args, paths),
+        null_exclude_roles=null_exclude, run_tag=grid_suffix(args),
     )
     grid.to_parquet(paths["grid"], index=False)
     nulls.to_parquet(paths["nulls"], index=False)
@@ -524,20 +557,56 @@ def _cmd_analyze_grid(args) -> int:
     from .analysis import analyze_grid
 
     paths = _paths(args)
-    for key in ("grid", "nulls"):
-        if not os.path.exists(paths[key]):
-            raise FileNotFoundError(
-                f"no grid artefact at {paths[key]}; run causal-patch --grid first")
-    grid = pd.read_parquet(paths["grid"])
-    nulls = pd.read_parquet(paths["nulls"])
+    grid, nulls, claims_path = load_grid_runs(args, paths)
     table = analyze_grid(grid, nulls, n_boot=args.n_boot, n_perm=args.n_perm,
                          q=args.q, seed=args.seed)
-    table.to_csv(paths["grid_claims"], index=False)
+    table.to_csv(claims_path, index=False)
+    paths = dict(paths, grid_claims=claims_path)
     print(f"  {int(table['survives_fdr'].sum())}/{len(table)} cells survive BH "
           f"(q={args.q}); {int(table['beats_random_site'].sum())} beat the matched "
           f"random-site null; {int(table['exceeds_perm_threshold'].sum())} exceed the "
           f"permutation max-statistic -> {paths['grid_claims']}")
     return 0
+
+
+def load_grid_runs(args, paths):
+    """``(grid, nulls, claims_path)`` for ``causal-analyze --grid``.
+
+    Without ``--merge-suffixes`` this reads the one grid named by
+    ``--output-suffix``. With it, the listed suffixed runs are read as well
+    and stacked by ``grid.merge_grid_runs`` (same draw, disjoint cells, each
+    cell matched to its own run's null); the claims file is then tagged with
+    every run, e.g. ``..._grid_claims_counterfactual_base_untested_no_social.csv``.
+    """
+    from .grid import merge_grid_runs
+
+    extra = [s.strip() for s in str(getattr(args, "merge_suffixes", "") or "").split(",")
+             if s.strip()]
+    base_suffix = grid_suffix(args)
+    suffixes = [base_suffix] + [s for s in extra if s != base_suffix]
+    condition = getattr(args, "condition", "no_social")
+    scheme = getattr(args, "scheme", "counterfactual")
+    direction = getattr(args, "direction", "denoise") or "denoise"
+    dsuf = "" if direction == "denoise" else f"_{direction}"
+    runs = []
+    for suffix in suffixes:
+        if suffix and not _SUFFIX_RE.match(suffix):
+            raise SystemExit(f"--merge-suffixes: {suffix!r} is not a valid suffix")
+        names = _grid_names(paths["base"], paths["prefix"], scheme, condition, dsuf, suffix)
+        for key in ("grid", "nulls"):
+            if not os.path.exists(names[key]):
+                raise FileNotFoundError(
+                    f"no grid artefact at {names[key]}; run causal-patch --grid first")
+        runs.append((suffix, pd.read_parquet(names["grid"]), pd.read_parquet(names["nulls"])))
+    if len(runs) == 1:
+        return runs[0][1], runs[0][2], paths["grid_claims"]
+    grid, nulls = merge_grid_runs(runs)
+    tag = "_".join(s or "base" for s in suffixes)
+    claims = _grid_names(paths["base"], paths["prefix"], scheme, condition, dsuf,
+                         tag)["grid_claims"]
+    print(f"  merged grid runs {[s or 'base' for s in suffixes]}: "
+          f"{grid['role'].nunique()} roles over {grid['row_id'].nunique()} turns")
+    return grid, nulls, claims
 
 
 _DISPATCH = {

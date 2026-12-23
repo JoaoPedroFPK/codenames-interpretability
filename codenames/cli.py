@@ -1811,7 +1811,10 @@ def _make_causal_patch_parser(sp) -> argparse.ArgumentParser:
     p.add_argument("--roles", default="all",
                    help="--grid only: comma list of roles, or 'all' = "
                         "hint,cand_target,cand_donor,final,generation,p_read,"
-                        "scaffold.")
+                        "scaffold, or 'untested' = post_hint,list_scaffold,"
+                        "cand_other,question,list_end,question_tail (the "
+                        "prompt positions 'all' leaves out; prefix is a no-op "
+                        "under causal masking).")
     p.add_argument("--layers", default="all",
                    help="--grid only: comma list of cached layer indices "
                         "(0 = embeddings), or 'all'.")
@@ -1824,6 +1827,22 @@ def _make_causal_patch_parser(sp) -> argparse.ArgumentParser:
                         "run (sufficiency, primary); 'noise' = corrupt states "
                         "into the clean run (necessity; e = share of the "
                         "answer destroyed). Noise writes *_noise files.")
+    p.add_argument("--output-suffix", default="",
+                   help="--grid only: tag for this grid run's files, "
+                        "{prefix}_causal_effects_grid_{scheme}_{suffix}_{condition} "
+                        "(and _nulls_). Also keys the checkpoints, so a second "
+                        "grid run cannot resume from or delete the first one's. "
+                        "Default '' is the original grid's name.")
+    p.add_argument("--overwrite", action="store_true",
+                   help="--grid only: replace existing grid/null files. Without "
+                        "it the command refuses to start when either exists.")
+    p.add_argument("--null-exclude-roles", default="tested",
+                   help="--grid only: base roles the random-site null may never "
+                        "draw from. 'tested' (default) = the roles under test; "
+                        "'grid' = hint,cand_target,cand_donor,final,generation, "
+                        "the pool of the original grid, for a run that extends "
+                        "it (e.g. --roles untested); or a comma list. Each draw "
+                        "also avoids the tokens of the roles it is matched to.")
     return p
 
 
@@ -1933,6 +1952,14 @@ def _make_causal_analyze_parser(sp) -> argparse.ArgumentParser:
     p.add_argument("--scheme", default="counterfactual", choices=list(_CAUSAL_SCHEMES))
     p.add_argument("--direction", default="denoise", choices=["denoise", "noise"],
                    help="--grid only: which grid to analyse (see causal-patch).")
+    p.add_argument("--output-suffix", default="",
+                   help="--grid only: read the grid run written with this "
+                        "causal-patch --output-suffix ('' = the original grid).")
+    p.add_argument("--merge-suffixes", default="",
+                   help="--grid only: comma list of further grid runs on the same "
+                        "draw to analyse together with --output-suffix's, e.g. "
+                        "'untested'. Each cell is matched to its own run's null; "
+                        "claims go to ..._grid_claims_{scheme}_base_untested_{condition}.csv.")
     return p
 
 

@@ -146,7 +146,7 @@ def analyze_grid(grid, nulls, *, n_boot: int = 10000, n_perm: int = 1000,
     Columns: mean effect with a turn-bootstrap CI and a REAL two-sided
     bootstrap p-value; BH across all cells; the paired contrast against the
     random-site null matched on token count (join on ``row_id`` and
-    ``n_positions == matched_n``); and the sign-flip permutation
+    ``n_positions == matched_n``, and on ``run`` for merged runs); and the sign-flip permutation
     max-statistic threshold per width (family-wise, conservative cross-check).
     """
     import pandas as pd
@@ -154,6 +154,15 @@ def analyze_grid(grid, nulls, *, n_boot: int = 10000, n_perm: int = 1000,
     grid = grid.copy()
     nulls = nulls.copy()
     key = ["row_id", "layer", "width"]
+    # Merged runs (grid.merge_grid_runs): a cell is matched to its own run's
+    # null only, never to a same-width draw from the other run.
+    if "run" in grid.columns and "run" in nulls.columns:
+        key = key + ["run"]
+    # A draw that found fewer than matched_n eligible tokens is not
+    # count-matched; it is left out of the paired contrast rather than
+    # compared as if it were.
+    if "n_positions" in nulls.columns:
+        nulls = nulls[nulls["n_positions"] >= nulls["matched_n"]]
     null_lookup = nulls.rename(columns={"effect": "null_effect"})[
         key + ["matched_n", "null_effect"]]
     merged = grid.merge(null_lookup, how="left", left_on=key + ["n_positions"],

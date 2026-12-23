@@ -327,6 +327,18 @@ ROLE_STYLE = {
     "p_read":      {"label": "$p_{read}$ alone",    "color": "#000000",                   "marker": "X"},
     "final":       {"label": "generating position", "color": OKABE_ITO["blue"],           "marker": "^"},
 }
+# Prompt positions the original grid left out (``causal-patch --grid --roles
+# untested``). Drawn only when such a run is merged in (``--grid-merge-suffixes``);
+# the Okabe-Ito palette is spent on the roles above, so these are greys with
+# their own markers.
+ROLE_STYLE.update({
+    "post_hint":     {"label": "post-hint scaffold",   "color": "#4d4d4d", "marker": "<"},
+    "list_scaffold": {"label": "list scaffold",        "color": "#6b6b6b", "marker": ">"},
+    "cand_other":    {"label": "candidates (other)",   "color": "#8a8a8a", "marker": "h"},
+    "question":      {"label": "question (all)",       "color": "#a6a6a6", "marker": "*"},
+    "list_end":      {"label": "end of list",          "color": "#262626", "marker": "d"},
+    "question_tail": {"label": "template before $p_{gen}$", "color": "#595959", "marker": "p"},
+})
 NULL_STYLE = {"label": "random site (count-matched)", "color": "#888888"}
 
 
@@ -379,6 +391,10 @@ def grid_curve(grid: pd.DataFrame, nulls: pd.DataFrame, *, width: int = 1,
     curve = confirmatory_curve(grid, width=width, n_boot=n_boot, seed=seed)
     rng = np.random.default_rng(seed)
     d = nulls[(nulls["width"] == width) & np.isfinite(nulls["effect"])]
+    # A merged grid (causal.grid.merge_grid_runs) carries the nulls of every
+    # run; the band stays the original run's, so adding roles does not move it.
+    if "run" in d.columns and (d["run"] == "base").any():
+        d = d[d["run"] == "base"]
     rows = []
     for layer, g in d.groupby("layer"):
         per_turn = g.groupby("row_id")["effect"].mean().to_numpy(dtype=float)
@@ -389,6 +405,36 @@ def grid_curve(grid: pd.DataFrame, nulls: pd.DataFrame, *, width: int = 1,
                      "lo": float(np.percentile(boot, 2.5)),
                      "hi": float(np.percentile(boot, 97.5))})
     return curve, pd.DataFrame(rows).sort_values("layer").reset_index(drop=True)
+
+
+def load_merged_grid(base: str, model: str, condition: str, dsuf: str,
+                     merge_suffixes: str = "") -> tuple:
+    """``(grid, nulls)`` for one model, with any suffixed grid runs merged in.
+
+    The original grid is ``{model}_causal_effects_grid_counterfactual_{condition}``;
+    a run written with ``causal-patch --output-suffix S`` is
+    ``..._counterfactual_S_{condition}``. Merging goes through
+    ``causal.grid.merge_grid_runs``, which refuses runs over different turns
+    or with overlapping cells.
+    """
+    from ..causal.grid import merge_grid_runs
+
+    def names(suffix):
+        tag = f"{suffix}_" if suffix else ""
+        return (os.path.join(base, f"{model}_causal_effects_grid_counterfactual_{tag}{condition}{dsuf}.parquet"),
+                os.path.join(base, f"{model}_causal_nulls_counterfactual_{tag}{condition}{dsuf}.parquet"))
+
+    suffixes = [s.strip() for s in str(merge_suffixes or "").split(",") if s.strip()]
+    g, nl = names("")
+    if not suffixes:
+        return pd.read_parquet(g), pd.read_parquet(nl)
+    runs = [("", pd.read_parquet(g), pd.read_parquet(nl))]
+    for suffix in suffixes:
+        sg, sn = names(suffix)
+        if not (os.path.exists(sg) and os.path.exists(sn)):
+            raise SystemExit(f"--grid-merge-suffixes: {sg} or {sn} is missing")
+        runs.append((suffix, pd.read_parquet(sg), pd.read_parquet(sn)))
+    return merge_grid_runs(runs)
 
 
 def fig_causal(per_model: Dict[str, tuple], conc_by_layer: pd.DataFrame,
@@ -673,6 +719,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="--fig causal: ignore the role x layer grid even if present")
     ap.add_argument("--grid-direction", default="denoise", choices=("denoise", "noise"),
                     help="--fig causal: which grid to draw (sufficiency / necessity)")
+    ap.add_argument("--grid-merge-suffixes", default="",
+                    help="--fig causal: comma list of causal-patch --output-suffix grid "
+                         "runs to merge into each model's grid (e.g. 'untested'); "
+                         "a model missing one of them is an error")
     ap.add_argument("--allow-no-patching", action="store_true",
                     help="--fig triangulation: draw a patched decoder (mistral, qwen) even if its "
                          "patching table is missing (default: refuse)")
@@ -707,7 +757,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             g = os.path.join(base, f"{m}_causal_effects_grid_counterfactual_{a.condition}{dsuf}.parquet")
             nl = os.path.join(base, f"{m}_causal_nulls_counterfactual_{a.condition}{dsuf}.parquet")
             if not a.no_grid and os.path.exists(g) and os.path.exists(nl):
-                grids[m] = (pd.read_parquet(g), pd.read_parquet(nl))
+                grids[m] = load_merged_grid(base, m, a.condition, dsuf, a.grid_merge_suffixes)
         emergence = {kv.split("=")[0]: int(kv.split("=")[1]) for kv in a.emergence.split(",") if kv}
         out = fig_causal(per_model,
                          _read(os.path.join(a.analysis_dir, "analysis_concordance_by_layer.csv")),

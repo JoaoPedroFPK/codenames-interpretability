@@ -78,8 +78,11 @@ def _frame_or(df):
 def test_roles_all_is_the_pre_registered_grid_set():
     assert parse_roles("all") == GRID_ROLES
     assert set(GRID_ROLES) >= {"hint", "cand_target", "cand_donor", "final", "generation"}
-    assert set(DERIVED_ROLES) == {"p_read", "scaffold"}
-    assert set(GRID_ROLES) >= set(DERIVED_ROLES)
+    assert set(DERIVED_ROLES) == {"p_read", "scaffold", "list_end", "question_tail"}
+    # 'all' is the pre-registered set and stays exactly what the original
+    # grid ran; the end-of-list roles belong to 'untested'.
+    assert GRID_ROLES == ("hint", "cand_target", "cand_donor", "final", "generation",
+                          "p_read", "scaffold")
 
 
 def test_roles_accepts_any_basis_or_derived_role_and_rejects_others():
@@ -318,7 +321,10 @@ def test_grid_resume_is_byte_identical(wired, dataset, tmp_path):
     runner.cmd_patch(_args(["causal-patch", *common]))
     first = pd.read_parquet(out / "mistral_causal_effects_grid_counterfactual_no_social.parquet")
     first_nulls = pd.read_parquet(out / "mistral_causal_nulls_counterfactual_no_social.parquet")
-    runner.cmd_patch(_args(["causal-patch", *common, "--resume"]))
+    # The finished files exist now, so the rerun must say --overwrite.
+    with pytest.raises(SystemExit, match="refusing to overwrite"):
+        runner.cmd_patch(_args(["causal-patch", *common, "--resume"]))
+    runner.cmd_patch(_args(["causal-patch", *common, "--resume", "--overwrite"]))
     again = pd.read_parquet(out / "mistral_causal_effects_grid_counterfactual_no_social.parquet")
     again_nulls = pd.read_parquet(out / "mistral_causal_nulls_counterfactual_no_social.parquet")
     key = ["row_id", "layer", "role", "width"]
