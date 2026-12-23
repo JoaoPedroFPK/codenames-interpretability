@@ -57,3 +57,5 @@ token.json
 *.md
 
 .env
+# Workbench bundle (derived from output/ by `python -m codenames.app.build`)
+/app/data/
