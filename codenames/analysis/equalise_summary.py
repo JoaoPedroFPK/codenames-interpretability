@@ -11,17 +11,19 @@ and the mean |LD_clean - LD_intervened| in logits. Ratios between cells
 (swap / equalise, L23 / peak, L5 / L23) are bootstrapped jointly, by
 resampling the same turns for both cells.
 
-    python -m codenames.analysis.equalise_summary            # every file present
-    python -m codenames.analysis.equalise_summary --strict   # fail if the sweep is missing
+    python -m codenames.analysis.equalise_summary                 # Mistral, every file present
+    python -m codenames.analysis.equalise_summary --strict        # fail if the sweep is missing
+    python -m codenames.analysis.equalise_summary --model qwen    # Qwen (peaks 9, 22)
 
-Inputs (under ``--output-dir``, default ``output``):
-    mistral_outputs/mistral_causal_equalise_sweep_<cond>.parquet   all layers, alpha = 1
-    mistral_outputs/mistral_causal_equalise_<cond>.parquet         dose run, L5/L23
-    random_qwen_outputs/random_qwen_causal_equalise_<cond>.parquet random-init null
-    mistral_outputs/mistral_causal_equalise_with_social.parquet    gate run (G4 only)
+Inputs (under ``--output-dir``, default ``output``), for ``<m>`` = ``--model``:
+    <m>_outputs/<m>_causal_equalise_sweep_<cond>.parquet           all layers, alpha = 1
+    <m>_outputs/<m>_causal_equalise[_dose]_<cond>.parquet          dose run at the two peaks
+    random_qwen_outputs/random_qwen_causal_equalise_<cond>.parquet random-init null (Mistral only)
+    <m>_outputs/<m>_causal_equalise[_gate]_with_social.parquet     gate run (G1, G4)
 
-Writes ``analysis/equalise_cells_<cond>.csv`` (one row per cell and file) and
-``analysis/equalise_key_numbers_<cond>.csv`` (the values the paper quotes).
+Writes ``analysis/equalise_cells[_<m>]_<cond>.csv`` (one row per cell and file)
+and ``analysis/equalise_key_numbers[_<m>]_<cond>.csv`` (the values the paper
+quotes); the suffix is omitted for Mistral, whose file names predate the flag.
 """
 from __future__ import annotations
 
@@ -35,6 +37,16 @@ import pandas as pd
 
 SEED = 2026
 N_BOOT = 10_000
+
+# Per model: the two similarity peaks (top-1 maxima of the cosine readout),
+# the band searched for the second-peak maximum, and the last layer index of
+# the residual stream (the post-final-norm entry). Mistral's band is the one
+# its August numbers were reported on; the others start halfway between peaks.
+MODELS = {
+    "mistral": {"peaks": (5, 23), "band2": (17, 29), "last": 32},
+    "qwen": {"peaks": (9, 22), "band2": (16, 27), "last": 28},
+    "llama": {"peaks": (5, 22), "band2": (14, 31), "last": 32},
+}
 
 
 def _pivot(df: pd.DataFrame, layer: int, arm: str, alpha: float) -> pd.DataFrame:
@@ -89,7 +101,12 @@ def all_cells(df: pd.DataFrame, source: str, **kw) -> pd.DataFrame:
 
 
 def key_numbers(sweep: Optional[pd.DataFrame], dose: Optional[pd.DataFrame],
-                null: Optional[pd.DataFrame], gate: Optional[pd.DataFrame], **kw) -> pd.DataFrame:
+                null: Optional[pd.DataFrame], gate: Optional[pd.DataFrame], *,
+                model: str = "mistral", **kw) -> pd.DataFrame:
+    cfg = MODELS[model]
+    p1, p2 = cfg["peaks"]
+    b2lo, b2hi = cfg["band2"]
+    tail_lo = cfg["last"] - 6
     out: List[Dict[str, object]] = []
 
     def add(key, value, lo=np.nan, hi=np.nan, source=""):
@@ -106,11 +123,11 @@ def key_numbers(sweep: Optional[pd.DataFrame], dose: Optional[pd.DataFrame],
                         add(f"{arm} L{layer} flip rate (LD<0)", r["flip_rate"], source=src)
                         add(f"{arm} L{layer} flip rate among clean-correct", r["flip_rate_clean_correct"], source=src)
                         add(f"{arm} L{layer} mean |dLD| (logits)", r["mean_abs_dld"], source=src)
-        a1 = {L: _pivot(dose, L, "equalise", 1.0) for L in (5, 23)}
-        add("equalise L5/L23 (a=1)", *joint_ratio(a1[5], a1[23], **kw), source=src)
-        add("swap/equalise L5 (a=1)", *joint_ratio(_pivot(dose, 5, "swap", 1.0), a1[5], **kw), source=src)
-        add("swap/equalise L23 (a=1)", *joint_ratio(_pivot(dose, 23, "swap", 1.0), a1[23], **kw), source=src)
-        for L in (5, 23):
+        a1 = {L: _pivot(dose, L, "equalise", 1.0) for L in (p1, p2)}
+        add(f"equalise L{p1}/L{p2} (a=1)", *joint_ratio(a1[p1], a1[p2], **kw), source=src)
+        for L in (p1, p2):
+            add(f"swap/equalise L{L} (a=1)", *joint_ratio(_pivot(dose, L, "swap", 1.0), a1[L], **kw), source=src)
+        for L in (p1, p2):
             e = [cell_effect(_pivot(dose, L, "equalise", a), n_boot=1)["e"]
                  for a in sorted(dose["alpha"].unique())]
             al = np.array(sorted(dose["alpha"].unique()))
@@ -135,7 +152,7 @@ def key_numbers(sweep: Optional[pd.DataFrame], dose: Optional[pd.DataFrame],
         base = null.drop_duplicates("row_id")
         add("null denominator mean", float((base["ld_clean"] - base["ld_corrupt"]).mean()), source=src)
         if dose is not None:
-            for L in (5, 23):
+            for L in (p1, p2):
                 t = cell_effect(_pivot(dose, L, "equalise", 1.0), n_boot=1)["mean_abs_dld"]
                 n_ = cell_effect(_pivot(null, L, "equalise", 1.0), n_boot=1)["mean_abs_dld"]
                 add(f"trained/null mean |dLD| ratio L{L}", t / n_, source="dose vs null")
@@ -146,8 +163,8 @@ def key_numbers(sweep: Optional[pd.DataFrame], dose: Optional[pd.DataFrame],
         add("G1 max |LD_int - LD_clean| at a=0",
             float((g["ld_intervened"] - g["ld_clean"]).abs().max()), source=src)
         for arm in ("equalise", "displacement"):
-            c = _pivot(gate, 5, arm, 1.0)
-            add(f"G4 {arm} L5 share |dLD|>1", float(((c["ld_clean"] - c["ld_intervened"]).abs() > 1).mean()),
+            c = _pivot(gate, p1, arm, 1.0)
+            add(f"G4 {arm} L{p1} share |dLD|>1", float(((c["ld_clean"] - c["ld_intervened"]).abs() > 1).mean()),
                 source=src)
         add("n turns (gate)", int(gate["row_id"].nunique()), source=src)
 
@@ -157,30 +174,36 @@ def key_numbers(sweep: Optional[pd.DataFrame], dose: Optional[pd.DataFrame],
         eq = sw[sw["arm"] == "equalise"].set_index("layer")
         peak = int(eq["e"].idxmax())
         add("equalise peak layer", peak, source=src)
-        for L in sorted(set([peak, 5, 6, 7, 21, 22, 23])):
+        near = {L for p in (p1, p2) for L in (p - 2, p - 1, p, p + 1, p + 2)} | {peak}
+        for L in sorted(L for L in near if L in eq.index):
             add(f"sweep equalise L{L}", eq.loc[L, "e"], eq.loc[L, "lo"], eq.loc[L, "hi"], src)
-        add("sweep equalise max |e| L26-32", float(eq.loc[26:, "e"].abs().max()), source=src)
-        hump2 = eq.loc[17:29, "e"]
+        add(f"sweep equalise max |e| L{tail_lo}-{cfg['last']}", float(eq.loc[tail_lo:, "e"].abs().max()), source=src)
+        hump2 = eq.loc[b2lo:b2hi, "e"]
         add("sweep equalise hump-2 max layer", int(hump2.idxmax()), source=src)
         add("sweep equalise hump-2 max", float(hump2.max()), source=src)
         dis = sw[sw["arm"] == "displacement"]
         add("sweep displacement max |e| (any layer)", float(dis["e"].abs().max()), source=src)
-        ht = sw[(sw["arm"] == "hold_target") & sw["layer"].between(5, 9)]
-        add("sweep hold_target min e L5-9", float(ht["e"].min()), source=src)
-        add("sweep hold_target max e L5-9", float(ht["e"].max()), source=src)
+        ht = sw[(sw["arm"] == "hold_target") & sw["layer"].between(p1, p1 + 4)]
+        add(f"sweep hold_target min e L{p1}-{p1 + 4}", float(ht["e"].min()), source=src)
+        add(f"sweep hold_target max e L{p1}-{p1 + 4}", float(ht["e"].max()), source=src)
+        for L in (p1, p2):
+            add(f"sweep displacement L{L}", *(sw[(sw["arm"] == "displacement") & (sw["layer"] == L)]
+                                               [["e", "lo", "hi"]].iloc[0]), source=src)
+            add(f"sweep swap L{L}", *(sw[(sw["arm"] == "swap") & (sw["layer"] == L)]
+                                       [["e", "lo", "hi"]].iloc[0]), source=src)
         sp = sw[sw["arm"] == "swap"].set_index("layer")
         add(f"sweep swap L{peak}", sp.loc[peak, "e"], sp.loc[peak, "lo"], sp.loc[peak, "hi"], src)
-        add(f"sweep swap L5 flip rate (LD<0)", sp.loc[5, "flip_rate"], source=src)
-        add(f"sweep equalise L5 flip rate (LD<0)", eq.loc[5, "flip_rate"], source=src)
+        add(f"sweep swap L{p1} flip rate (LD<0)", sp.loc[p1, "flip_rate"], source=src)
+        add(f"sweep equalise L{p1} flip rate (LD<0)", eq.loc[p1, "flip_rate"], source=src)
         add(f"sweep swap L{peak} flip rate among clean-correct", sp.loc[peak, "flip_rate_clean_correct"], source=src)
         add(f"sweep equalise L{peak} flip rate among clean-correct", eq.loc[peak, "flip_rate_clean_correct"], source=src)
         s1 = sweep[np.isclose(sweep["alpha"], 1.0)]
         add(f"swap/equalise L{peak}", *joint_ratio(_pivot(s1, peak, "swap", 1.0),
                                                      _pivot(s1, peak, "equalise", 1.0), **kw), source=src)
-        add(f"L23/L{peak} equalise", *joint_ratio(_pivot(s1, 23, "equalise", 1.0),
+        add(f"L{p2}/L{peak} equalise", *joint_ratio(_pivot(s1, p2, "equalise", 1.0),
                                                    _pivot(s1, peak, "equalise", 1.0), **kw), source=src)
-        add("L5/L23 equalise (sweep)", *joint_ratio(_pivot(s1, 5, "equalise", 1.0),
-                                                     _pivot(s1, 23, "equalise", 1.0), **kw), source=src)
+        add(f"L{p1}/L{p2} equalise (sweep)", *joint_ratio(_pivot(s1, p1, "equalise", 1.0),
+                                                     _pivot(s1, p2, "equalise", 1.0), **kw), source=src)
         add("n turns (sweep)", int(s1["row_id"].nunique()), source=src)
     return pd.DataFrame(out)
 
@@ -189,21 +212,33 @@ def _maybe(path: str) -> Optional[pd.DataFrame]:
     return pd.read_parquet(path) if os.path.exists(path) else None
 
 
+def _first(*paths: str) -> str:
+    """The first of ``paths`` that exists, else the first (reported as missing)."""
+    return next((p for p in paths if os.path.exists(p)), paths[0])
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--output-dir", default="output")
+    ap.add_argument("--model", default="mistral", choices=sorted(MODELS))
     ap.add_argument("--condition", default="no_social")
     ap.add_argument("--n-boot", type=int, default=N_BOOT)
     ap.add_argument("--seed", type=int, default=SEED)
     ap.add_argument("--strict", action="store_true", help="fail if the sweep file is missing")
     a = ap.parse_args(argv)
-    od, cond = a.output_dir, a.condition
+    od, cond, m = a.output_dir, a.condition, a.model
+    md = os.path.join(od, f"{m}_outputs")
     paths = {
-        "sweep": os.path.join(od, "mistral_outputs", f"mistral_causal_equalise_sweep_{cond}.parquet"),
-        "dose": os.path.join(od, "mistral_outputs", f"mistral_causal_equalise_{cond}.parquet"),
-        "null": os.path.join(od, "random_qwen_outputs", f"random_qwen_causal_equalise_{cond}.parquet"),
-        "gate": os.path.join(od, "mistral_outputs", "mistral_causal_equalise_with_social.parquet"),
+        "sweep": os.path.join(md, f"{m}_causal_equalise_sweep_{cond}.parquet"),
+        "dose": _first(os.path.join(md, f"{m}_causal_equalise_dose_{cond}.parquet"),
+                       os.path.join(md, f"{m}_causal_equalise_{cond}.parquet")),
+        "gate": _first(os.path.join(md, f"{m}_causal_equalise_gate_with_social.parquet"),
+                       os.path.join(md, f"{m}_causal_equalise_with_social.parquet"),
+                       os.path.join(md, f"{m}_causal_equalise_gate_{cond}.parquet")),
     }
+    # The random-init null was run at Mistral's two peak layers only.
+    if m == "mistral":
+        paths["null"] = os.path.join(od, "random_qwen_outputs", f"random_qwen_causal_equalise_{cond}.parquet")
     data = {k: _maybe(p) for k, p in paths.items()}
     for k, p in paths.items():
         print(f"{k:6s} {'ok     ' if data[k] is not None else 'MISSING'} {p}", file=sys.stderr)
@@ -211,10 +246,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raise SystemExit("sweep parquet missing (--strict)")
     kw = {"n_boot": a.n_boot, "seed": a.seed}
     cells = pd.concat([all_cells(d, k, **kw) for k, d in data.items() if d is not None], ignore_index=True)
-    keys = key_numbers(data["sweep"], data["dose"], data["null"], data["gate"], **kw)
+    keys = key_numbers(data["sweep"], data["dose"], data.get("null"), data["gate"], model=m, **kw)
     os.makedirs(os.path.join(od, "analysis"), exist_ok=True)
-    cpath = os.path.join(od, "analysis", f"equalise_cells_{cond}.csv")
-    kpath = os.path.join(od, "analysis", f"equalise_key_numbers_{cond}.csv")
+    tag = "" if m == "mistral" else f"{m}_"
+    cpath = os.path.join(od, "analysis", f"equalise_cells_{tag}{cond}.csv")
+    kpath = os.path.join(od, "analysis", f"equalise_key_numbers_{tag}{cond}.csv")
     cells.to_csv(cpath, index=False)
     keys.to_csv(kpath, index=False)
     with pd.option_context("display.max_rows", 500, "display.width", 160):
