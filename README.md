@@ -11,8 +11,11 @@ thesis:
 > UFRGS, 2026. Advisor: Prof. Dr. Bruno Iochins Grisci.
 
 The thesis is the reference for the motivation, the full methodology, and the
-empirical findings; this repository is the record of how the measurements were
-produced.
+empirical findings of the geometric study; this repository is the record of how
+the measurements were produced. Since the thesis, the repository has grown a
+second study, described under [After the thesis](#after-the-thesis), which
+asks whether the layers where the geometry peaks are the layers where the model
+has its answer, and whether the model uses that similarity at all.
 
 ## What this work asks
 
@@ -51,6 +54,15 @@ as metadata but is not isolated by the design.
 | 6 | T5-base (encoder only) | `notebooks/06_t5.ipynb` | `t5` | Bidirectional | RPE | |
 | 7 | ModernBERT-base | `notebooks/07_modernbert.ipynb` | `modernbert` | Local + global | RoPE | |
 
+Three decoders were added after the thesis and run through the job queue
+(see [Remote execution](#remote-execution)) rather than a dedicated notebook:
+
+| Model | Prefix | Role |
+|-------|--------|------|
+| Llama-3.1-8B-Instruct | `llama` | Third instruction-tuned decoder (geometry, lens, rotation) |
+| Mistral-7B-v0.2 (base) | `mistral_base` | Base checkpoint of model 1 (geometry only) |
+| Qwen2.5-7B (base) | `qwen_base` | Base checkpoint of model 2 (geometry only) |
+
 ## Repository layout
 
 ```
@@ -69,10 +81,13 @@ codenames-interpretability/
 │   ├── persistence.py              # File I/O for CSV / parquet / NPZ
 │   ├── models/                     # One file per model: load_<name>()
 │   ├── lens/                       # Vocabulary-space lens pipeline (raw + tuned)
+│   ├── causal/                     # Activation patching and the similarity rotation
+│   ├── data_swow.py                # Loader for a second word-association corpus (not yet run)
 │   ├── remote/                     # Drive-mediated job queue for Colab runs
-│   ├── analysis/                   # Cross-model tables and the figure set
+│   ├── analysis/                   # Cross-model tables, paper figures, rotation summary
 │   └── viz/                        # Per-board heatmaps and 2D projections
-├── notebooks/                      # Thin orchestration shells (00 runner, 01–07 per model, 08 lens)
+├── notebooks/                      # Thin orchestration shells (00 runner, 01–07 per model, 08 lens, 09 causal)
+├── tests/
 ├── pyproject.toml
 ├── LICENSE
 └── README.md
@@ -156,15 +171,22 @@ Installing the package exposes `codenames-experiment`:
 | `lens-extract` | Dump per-layer hidden states at the generating position (GPU) |
 | `lens-tune` | Train tuned-lens translators on generic text (GPU, `[lens]` extra) |
 | `lens-apply` | Score board candidates through the raw/tuned lens (offline) |
-| `lens-analyze` | Pre-registered lens trajectory analysis + overlay figures |
+| `lens-analyze` | Lens trajectory analysis + overlay figures |
+| `causal-extract` | Paired clean/corrupted forward passes over the seeded sample (GPU) |
+| `causal-scan` | Attribution-patching screen over layers and positions (GPU) |
+| `causal-pilot` | Method-validation gate on a pilot draw, run before the full patching (GPU) |
+| `causal-patch` | Real activation patches; `--grid` patches every role at every layer (GPU) |
+| `causal-steer` | Interventions on the candidate states, including the similarity rotation (GPU) |
+| `causal-analyze` | Multiple-comparison correction, bootstrap intervals and figures (offline) |
+| `job-submit`, `job-status`, `job-logs`, `job-cancel`, `job-sync`, `job-runner` | Remote execution on Colab (see below) |
 
 A run checkpoints incrementally so a dead Colab runtime can be continued:
 
 ```bash
 codenames-experiment run \
     --model mistral \
-    --dataset /content/drive/MyDrive/TCC/clue_generation.csv \
-    --output-dir /content/drive/MyDrive/TCC/mistral_outputs \
+    --dataset /content/drive/MyDrive/Codenames-Research/clue_generation.csv \
+    --output-dir /content/drive/MyDrive/Codenames-Research/mistral_outputs \
     --full --resume
 ```
 
@@ -190,11 +212,12 @@ reference path for speed; each is quantified against the reference path by
 
 ### Lens study (post-thesis extension)
 
-The lens pipeline (`docs/specs/lens_spec.md`) reads the model's own next-token channel
-per layer at the generating position, restricted to the board candidates, to
-adjudicate whether the thesis's cosine–generation gap is metric blindness or
-representational decay. It is scoped to the causal decoders (`mistral`,
-`qwen`, `qwen_random`).
+The lens pipeline reads the model's own next-token channel per layer,
+restricted to the board candidates, to decide whether the thesis's
+cosine–generation gap is metric blindness or representational decay. It is
+read both at the last prompt token and at the position that emits the answer
+word, and is scoped to the causal decoders (`mistral`, `qwen`, `llama`, and
+the random-init `qwen_random`).
 
 Two lens readouts are reported side by side as a deliberate bracket, not as
 competing instruments. The **raw logit lens** projects each layer's hidden
@@ -237,7 +260,7 @@ codenames-experiment lens-analyze --output-root output \
     --models mistral,qwen --random-model random_qwen --condition no_social
 ```
 
-`lens-analyze` writes curves, the pre-registered decision table, controls,
+`lens-analyze` writes curves, the decision table, controls,
 and per-model overlay figures under `output/lens_analysis/` and
 `visualization/lens/`. Interpret nothing before the calibration gate and the
 random-init null pass (see the notebook's closing notes).
@@ -289,6 +312,44 @@ whose checksums already match. `--skip-vectors` omits the multi-GB `.npz`/`.npy`
 artifacts; since `codenames/viz` and the `boards`/`trust`/`examples` aggregate
 steps require them, that flag is for iteration only, never a final pull.
 
+## After the thesis
+
+The thesis found that hint-to-target similarity in the causal decoders peaks
+early in the stack and then collapses toward the output. Followed through all
+layers, the similarity curve of each decoder has two peaks of nearly equal
+top-1 accuracy, one early and one late. The follow-up study asks two
+questions of those peaks.
+
+**When is the answer available?** The lens (above) reads whether the target
+is decodable at the position that emits the answer, and activation patching
+(`codenames/causal/`) measures which positions and layers carry it. Patching
+uses counterfactual pairs: the hint is replaced by a donor hint of equal token
+length whose own target is a different word on the same board, and states are
+copied from the clean run into the corrupted one (sufficiency) or the other
+way (necessity), at every layer and for every role in the prompt: the hint,
+each candidate, the list and question scaffolding, the last prompt token, the
+generated tokens and the answer position. A count-matched random-position
+baseline gives the null. Effects are shares of the clean-minus-corrupted logit
+difference.
+
+**Does the model use the similarity?** `causal-steer --intervention equalise`
+rotates the candidate states at a chosen layer so that every candidate has the
+same cosine to the hint, leaving each state's norm unchanged, and compares the
+change in the logit difference against a control that moves the states by the
+same amount without changing any cosine. Arms `swap` and `hold_target`
+exchange two angles or keep the target's angle fixed. `--cumulative` re-applies
+the rotation at every layer from the chosen one onward, and every run records
+whether the equalised similarities stay equal in the layers that follow.
+`python -m codenames.analysis.equalise_summary` turns the outputs into the
+reported numbers with turn-level bootstrap intervals.
+
+Status (December 2026): geometry and lens are complete for Mistral, Qwen and
+Llama; the patching grids are complete for Mistral and Qwen; the single-layer
+rotation is complete for Mistral. The rotation on Qwen and Llama, the
+cumulative rotation, and patching of the remaining prompt positions are
+running. A replication on a second word-association corpus is designed
+(`codenames/data_swow.py`) but not yet run.
+
 ## Mapping the thesis to the code
 
 | Thesis section | Implemented in |
@@ -306,16 +367,22 @@ steps require them, that flag is for iteration only, never a final pull.
 
 ## Environment
 
-Dependencies are pinned in `pyproject.toml` to the versions used for the
-reported runs (`torch==2.5.1`, `transformers==4.48.0`, `numpy==2.0.2`, and the
-rest of the scientific stack), chosen to coexist with Colab's environment. The
+`transformers` is pinned (`==4.48.0`); `torch`, `numpy` and `pandas` are
+floors (`torch>=2.5.1`, `numpy>=2.0.2`, `pandas>=2.2.2`), because Colab's image
+moved past the exact versions the thesis runs used (`torch` 2.5.1, `numpy`
+2.0.2) and those wheels no longer install there. `codenames-experiment doctor`
+reports what is installed. The
 plotting stack is an optional `[viz]` extra so the extraction path stays light.
 The reported runs used Python 3.10 on a single NVIDIA A100.
 
 ```bash
 pip install -e .          # extraction + analysis tables
 pip install -e ".[viz]"   # plus figures and projections
+pip install -e ".[lens]"  # plus the tuned-lens training corpus
+pip install -e ".[remote]" # plus the Drive job-queue client
 ```
+
+Tests: `python -m pytest tests`.
 
 ## License
 
