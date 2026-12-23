@@ -1444,6 +1444,10 @@ def _add_store_args(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("--drive-root", default="Codenames-Research",
                    help="Drive folder holding the run outputs and the _jobs tree.")
+    p.add_argument("--jobs-tree", default="_jobs",
+                   help=("Jobs tree under --drive-root. Each tree is one queue with "
+                         "its own runner and heartbeat; a second Colab session "
+                         "pointed at _jobs_b runs a second, disjoint queue."))
     p.add_argument("--token", default="token.json",
                    help="OAuth token cache path.")
     p.add_argument("--client-secret", default="client_secret.json",
@@ -1470,7 +1474,7 @@ def _open_remote_store(args):
 
     creds = load_credentials(Path(args.token), Path(args.client_secret))
     service = build_drive_service(creds)
-    root = resolve_folder(service, [args.drive_root, "_jobs"], create=True)
+    root = resolve_folder(service, [args.drive_root, args.jobs_tree], create=True)
     store = DriveApiStore(service, root)
     store.ensure_layout()
     return store
