@@ -1,9 +1,9 @@
 # codenames-interpretability
 
-Layer-wise word representation geometry across seven transformer
-architectures, measured on the clue-selection turns of the Codenames Duet
-word-association game. This repository holds the experimental code for the
-thesis:
+Layer-wise word representation geometry in transformer language models,
+measured on the clue-selection turns of the Codenames Duet word-association
+game. This repository holds the experimental code for the thesis, which
+compared seven transformer architectures:
 
 > **João Pedro Ferreira Pereira Königs.** *Cross-Architectural Analysis of
 > Layer-wise Representations in Transformer Language Models on a Word
@@ -95,7 +95,16 @@ codenames-interpretability/
 
 The package contains the methodology; each notebook is a short shell that
 imports it, loads one model, runs the extraction loop with per-cell visibility,
-and writes results. All seven notebooks consume the same package.
+and writes results. The seven model notebooks (01–07) consume the same
+package; `00_runner` drives the job queue, and `08_lens` and `09_causal` run
+the GPU stages of the lens and causal studies.
+
+`--model` takes the registry key (`qwen_random`, `bert_random`), while outputs
+are written under the prefix in the table (`random_qwen_outputs/`). The
+random-init controls also take `--init-seed` for the weight initialisation;
+runs at seeds other than the default write to `<prefix>_s<seed>_outputs/`
+(seeds 2027 and 2028 were run for both controls), while the contract seed
+2026 still fixes sampling, shuffles and bootstrap.
 
 ## Methodology in brief
 
@@ -168,7 +177,7 @@ Installing the package exposes `codenames-experiment`:
 | `doctor` | Verify installed dependencies match the pinned set |
 | `visualize` | Render per-board heatmaps and 2D projections (`[viz]` extra) |
 | `aggregate` | Build the cross-model tables and figure set (`[viz]` extra) |
-| `lens-extract` | Dump per-layer hidden states at the generating position (GPU) |
+| `lens-extract` | Dump per-layer hidden states at the last prompt token, the answer position and the candidate spans (GPU) |
 | `lens-tune` | Train tuned-lens translators on generic text (GPU, `[lens]` extra) |
 | `lens-apply` | Score board candidates through the raw/tuned lens (offline) |
 | `lens-analyze` | Lens trajectory analysis + overlay figures |
