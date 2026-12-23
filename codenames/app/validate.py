@@ -190,10 +190,11 @@ def expected_checks() -> List[tuple]:
     for m, arm, layer, v in (("mistral", "equalise", 5, .0512), ("mistral", "equalise", 23, .0032),
                              ("mistral", "swap", 5, .0439), ("qwen", "equalise", 9, .0622),
                              ("qwen", "equalise", 22, .0080), ("qwen", "displacement", 9, .0072),
-                             ("qwen", "displacement", 22, .0053)):
+                             ("qwen", "displacement", 22, .0053), ("mistral", "displacement", 5, .0040),
+                             ("mistral", "displacement", 23, .0014)):
         add(m, f"rotation cumulative {arm} from L{layer}", v, H4,
             lambda a, f, arm=arm, L=layer: _rot(a, "cum", arm, L))
-    add("mistral", "cumulative displacement control flagged invalid", False, 0,
+    add("mistral", "cumulative displacement control valid (distance-matched rerun)", True, 0,
         lambda a, f: a["rotation"]["cum"]["displacement_control_valid"])
     add("qwen", "cumulative displacement control valid (distance-matched)", True, 0,
         lambda a, f: a["rotation"]["cum"]["displacement_control_valid"])

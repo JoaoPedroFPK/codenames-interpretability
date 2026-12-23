@@ -62,6 +62,14 @@ remote = [
     "google-api-python-client==2.149.0",
     "google-auth-oauthlib==1.2.1",
 ]
+# Local interactive workbench (`python -m codenames.app.ui`). Never imported by
+# the experiment or Colab paths, so kept out of the core pin set. Install with
+# `pip install -e ".[app]"` (or `make app-install`).
+app = [
+    "dash==3.2.0",
+    "dash-mantine-components==2.3.0",
+    "plotly==6.5.0",
+]
 
 [project.scripts]
 codenames-experiment = "codenames.cli:main"

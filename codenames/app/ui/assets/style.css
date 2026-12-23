@@ -1,0 +1,104 @@
+/* Codenames interpretability workbench. Colours of data come from theme.py; this file
+   only lays things out and gives the neutral chrome a light and a dark face. */
+
+:root {
+  --cn-ink: #1f2328;
+  --cn-muted: #5f6670;
+  --cn-line: #e3e6ea;
+  --cn-tile-bg: #ffffff;
+  --cn-tile-shade: 31, 35, 40;
+  --cn-surface: #f7f8fa;
+  --cn-target: #0072B2;
+  --cn-donor: #D55E00;
+  --cn-hint: #CC79A7;
+}
+[data-mantine-color-scheme="dark"] {
+  --cn-ink: #e6e6e6;
+  --cn-muted: #a8adb4;
+  --cn-line: #33373d;
+  --cn-tile-bg: #25282d;
+  --cn-tile-shade: 235, 235, 235;
+  --cn-surface: #1d1f23;
+}
+
+body { font-feature-settings: "tnum" 1; }
+
+.cn-md p { margin: 0.25rem 0 0.5rem; line-height: 1.55; }
+.cn-md ul, .cn-md ol { margin: 0.25rem 0 0.5rem; padding-left: 1.25rem; line-height: 1.55; }
+.cn-md li { margin-bottom: 0.25rem; }
+.cn-md code { font-size: 0.85em; }
+.cn-md mjx-container[display="true"] { margin: 0.6rem 0 !important; overflow-x: auto; overflow-y: hidden; }
+
+.cn-panel { height: 100%; }
+.cn-explain { margin-bottom: 0.5rem; }
+.cn-explain .mantine-Accordion-control { padding: 2px 6px; min-height: 0; }
+.cn-explain .mantine-Accordion-label { padding: 4px 0; }
+.cn-explain .mantine-Accordion-content { padding: 4px 8px 8px 30px; font-size: 0.875rem; }
+
+/* --- board tiles -------------------------------------------------------- */
+.cn-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+  gap: 8px;
+}
+.cn-tile {
+  position: relative;
+  border: 1px solid var(--cn-line);
+  border-radius: 8px;
+  padding: 10px 8px 8px;
+  min-height: 70px;
+  background:
+    linear-gradient(rgba(var(--cn-tile-shade), calc(var(--shade) * 0.32)), rgba(var(--cn-tile-shade), calc(var(--shade) * 0.32))),
+    var(--cn-tile-bg);
+  transition: background 160ms linear;
+  text-align: center;
+  display: flex; flex-direction: column; justify-content: center;
+}
+.cn-tile-word { font-weight: 600; font-size: 0.95rem; letter-spacing: 0.01em; text-transform: uppercase; color: var(--cn-ink); }
+.cn-tile-rank { position: absolute; top: 3px; left: 6px; font-size: 0.7rem; color: var(--cn-muted); }
+.cn-tile-badges { display: flex; gap: 4px; justify-content: center; margin-top: 4px; min-height: 16px; flex-wrap: wrap; }
+.cn-tile.is-target { border: 3px solid var(--cn-target); padding: 8px 6px 6px; }
+.cn-tile.is-donor { border: 3px solid var(--cn-donor); padding: 8px 6px 6px; }
+.cn-tile.is-answer { box-shadow: 0 0 0 2px var(--cn-tile-bg), 0 0 0 4px var(--cn-ink); }
+.cn-badge { font-size: 0.65rem; padding: 0 5px; border-radius: 6px; background: var(--cn-ink); color: var(--cn-tile-bg); line-height: 16px; }
+.cn-badge-target { background: var(--cn-target); color: #fff; }
+.cn-badge-donor { background: var(--cn-donor); color: #fff; }
+
+.cn-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.8rem; color: var(--cn-muted); margin-top: 10px; }
+.cn-chip { white-space: nowrap; }
+
+/* --- sticky layer bar ---------------------------------------------------- */
+.cn-layerbar {
+  position: sticky; top: 60px; z-index: 50;
+  background: var(--mantine-color-body);
+  border-bottom: 1px solid var(--cn-line);
+  padding: 10px 4px 22px;
+  margin-bottom: 12px;
+}
+.cn-layer-readout { min-width: 230px; font-variant-numeric: tabular-nums; }
+
+/* --- prompts ------------------------------------------------------------- */
+.cn-prompt { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; line-height: 1.9; word-break: break-word; }
+.cn-tok { padding: 1px 1px; margin-right: 1px; border-radius: 2px; white-space: pre-wrap; }
+.cn-tok.role-answer { font-weight: 700; outline: 1px dashed var(--cn-muted); }
+
+.cn-stat { padding: 6px 10px; border: 1px solid var(--cn-line); border-radius: 8px; min-width: 96px; }
+.cn-stat-label { font-size: 0.7rem; color: var(--cn-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.cn-stat-value { font-size: 1.05rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.cn-formula { background: var(--cn-surface); border-radius: 8px; padding: 6px 12px; }
+.cn-nav a { text-decoration: none; }
+.cn-hero { max-width: 880px; }
+.cn-pending { border-left: 3px solid #E69F00; padding-left: 10px; }
+.cn-table td, .cn-table th { font-variant-numeric: tabular-nums; }
+
+/* Display math never pushes its box wider than the panel. */
+.cn-md mjx-container[display="true"] { overflow-x: auto; overflow-y: hidden; max-width: 100%; padding-bottom: 2px; }
+
+/* Narrow screens: the layer bar wraps (buttons and readout on one line, slider below),
+   tables scroll inside their card instead of widening the page. */
+@media (max-width: 700px) {
+  .cn-layerbar > .mantine-Group-root { flex-wrap: wrap !important; }
+  .cn-layerbar > .mantine-Group-root > div[style*="flex: 1"] { order: 3; flex-basis: 100% !important; padding: 8px 4px 18px !important; }
+  table { display: block; overflow-x: auto; max-width: 100%; }
+}

@@ -58,4 +58,4 @@ token.json
 
 .env
 # Workbench bundle (derived from output/ by `python -m codenames.app.build`)
-/app/data/
+/app/data*/
