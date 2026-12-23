@@ -499,7 +499,7 @@ def run_equalise_stage(
     *, model, tokenizer, df_sample, chat_template_strategy, mode, seed,
     layers: Sequence[int], alphas: Sequence[float] = (1.0,),
     device: Optional[str] = None, generation_csv: Optional[str] = None,
-    cumulative: bool = False,
+    cumulative: bool = False, batch_arms: bool = True,
 ) -> pd.DataFrame:
     """Rotate the candidate states until the hint points at none of them (§5C).
 
@@ -540,10 +540,16 @@ def run_equalise_stage(
     hint-to-candidate geometry at l+1, l+2, l+4 and the top state in the
     intervened run, beside the clean run's at the same depth, so a single-layer
     run shows whether the equalised cosines stay equalised.
+
+    ``batch_arms=True`` (default) runs the four arms of one (turn, layer,
+    alpha) as ONE forward pass, batch row r carrying arm r; the inputs are the
+    same tokens so no padding is involved, and every hook writes only its own
+    row. ``False`` runs one forward per arm, the reference the batched path is
+    tested against.
     """
     import torch
 
-    from .patch import _decoder_layers, module_for_layer, patch_hook
+    from .patch import _decoder_layers, module_for_layer
 
     ctx = _Context(model=model, tokenizer=tokenizer, df_sample=df_sample,
                    chat_template_strategy=chat_template_strategy, mode=mode,
@@ -599,33 +605,53 @@ def run_equalise_stage(
                 # Per (layer, candidate) distances equalise moved, replayed by
                 # the displacement control in the cumulative mode.
                 realised: Dict = {}
-                for arm in EQUALISE_ARMS:
-                    moved = [0.0]
-                    positions, values = _rotated_sites(hidden, spans, arms[arm])
-                    if not positions:
+                sites = {arm: _rotated_sites(hidden, spans, arms[arm])
+                         for arm in EQUALISE_ARMS}
+                live = [arm for arm in EQUALISE_ARMS if sites[arm][0]]
+                # One forward with one batch row per arm, or one forward per arm.
+                groups = [live] if batch_arms else [[arm] for arm in live]
+                results: Dict[str, Tuple] = {}
+                for group in groups:
+                    if not group:
                         continue
+                    moved = {arm: [0.0] for arm in group}
                     handles = []
                     try:
                         for j in hooked:
                             module = module_for_layer(model, decoder_layers, j, top)
-                            if cumulative:
-                                hook = _geometry_hook(
-                                    spans, hint_span, arm, alpha=float(alpha),
-                                    target=target, donor=donor, seed=seed, layer_index=j,
-                                    record=realised if arm == "equalise" else None,
-                                    distances=realised if arm == "displacement" else None,
-                                    moved=moved)
-                            else:
-                                hook = patch_hook(positions,
-                                                  torch.stack(values).to(hidden.dtype))
-                            handles.append(module.register_forward_hook(hook))
+                            # Registered in arm order, so at every layer the
+                            # equalise row records its distances before the
+                            # displacement row replays them.
+                            for r, arm in enumerate(group):
+                                if cumulative:
+                                    hook = _geometry_hook(
+                                        spans, hint_span, arm, alpha=float(alpha),
+                                        target=target, donor=donor, seed=seed,
+                                        layer_index=j,
+                                        record=realised if arm == "equalise" else None,
+                                        distances=(realised if arm == "displacement"
+                                                   else None),
+                                        moved=moved[arm], row=r)
+                                else:
+                                    positions, values = sites[arm]
+                                    hook = _row_patch_hook(
+                                        r, positions, torch.stack(values).to(hidden.dtype))
+                                handles.append(module.register_forward_hook(hook))
+                        batch = {k: v.repeat(len(group), *([1] * (v.dim() - 1)))
+                                 for k, v in inputs.items()}
                         with torch.no_grad():
-                            out = model(**inputs, output_hidden_states=True)
-                        logits = out.logits[0, p_read].detach().float().cpu().numpy()
-                        states = out.hidden_states
+                            out = model(**batch, output_hidden_states=True)
                     finally:
                         for handle in handles:
                             handle.remove()
+                    for r, arm in enumerate(group):
+                        results[arm] = (
+                            out.logits[r, p_read].detach().float().cpu().numpy(),
+                            tuple(s[r:r + 1] for s in out.hidden_states),
+                            moved[arm][0])
+                    del out
+                for arm in live:
+                    logits, states, moved_cum = results[arm]
                     new_vectors = arms[arm]
                     after = cosine_to(new_vectors, hint_vec)
                     row = {
@@ -644,7 +670,7 @@ def run_equalise_stage(
                         "layer_last": int(hooked[-1]),
                         # Total distance the pooled candidates were moved,
                         # summed over hooked layers and candidates.
-                        "moved_total": (moved[0] if cumulative else
+                        "moved_total": (moved_cum if cumulative else
                                         sum(_moved(candidates, arms[arm]).values())),
                     }
                     row.update(_persistence(states, cache, layer, hint_span, spans,
@@ -721,7 +747,7 @@ def _moved(old, new) -> Dict[str, float]:
 def _geometry_hook(spans, hint_span, arm: str, *, alpha: float, target: str,
                    donor: str, seed: int, layer_index: int,
                    record: Optional[Dict] = None, distances: Optional[Dict] = None,
-                   moved: Optional[List[float]] = None):
+                   moved: Optional[List[float]] = None, row: int = 0):
     """Forward hook that re-imposes ``arm`` on the states the module emits.
 
     Unlike ``patch_hook`` it writes no precomputed values: it pools the
@@ -736,13 +762,12 @@ def _geometry_hook(spans, hint_span, arm: str, *, alpha: float, target: str,
     ask for a full-size move at every layer (the control never equalises),
     while equalise itself makes one full move and then small corrections.
     ``moved`` accumulates the total distance applied, for the output row.
+    ``row`` is the batch row this arm owns; only that row is read and written.
     """
-    import torch
-
     def hook(_module, _inputs, output):
         is_tuple = isinstance(output, tuple)
         hidden = output[0] if is_tuple else output
-        current = hidden[0]
+        current = hidden[row]
         hint_vec = current[hint_span[0]:hint_span[1]].mean(0).double().cpu().numpy()
         candidates = _pooled_spans(current, spans)
         if target in candidates and donor in candidates:
@@ -760,6 +785,18 @@ def _geometry_hook(spans, hint_span, arm: str, *, alpha: float, target: str,
                 moved[0] += sum(step.values())
             positions, values = _rotated_sites(current, spans, new)
             for position, value in zip(positions, values):
-                hidden[:, position, :] = value.to(hidden.dtype)
+                hidden[row, position, :] = value.to(hidden.dtype)
+        return (hidden,) + tuple(output[1:]) if is_tuple else hidden
+    return hook
+
+
+def _row_patch_hook(row: int, positions: Sequence[int], values):
+    """``patch_hook`` restricted to one batch row: the single-layer arms, each
+    writing its own precomputed values into its own row."""
+    def hook(_module, _inputs, output):
+        is_tuple = isinstance(output, tuple)
+        hidden = output[0] if is_tuple else output
+        for slot, position in enumerate(positions):
+            hidden[row, position, :] = values[slot].to(hidden.dtype).to(hidden.device)
         return (hidden,) + tuple(output[1:]) if is_tuple else hidden
     return hook

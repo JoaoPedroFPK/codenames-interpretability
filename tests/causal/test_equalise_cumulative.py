@@ -192,3 +192,43 @@ def test_single_layer_displacement_moves_as_far_as_equalise(tiny):
     out = _run(tiny, layers=[1], alphas=(1.0,))
     moved = out.pivot_table(index="row_id", columns="arm", values="moved_total")
     np.testing.assert_allclose(moved["displacement"], moved["equalise"], rtol=1e-6)
+
+
+# --- batched arms: one forward per (turn, layer, alpha) ----------------------------
+
+def _assert_same(batched, unbatched):
+    key = ["row_id", "layer", "arm", "alpha"]
+    assert list(batched.columns) == list(unbatched.columns)
+    pd.testing.assert_frame_equal(batched[key], unbatched[key])   # same rows, same order
+    for column in batched.columns:
+        if column.startswith("target_top1"):
+            # A bool over cosines that equalise makes equal to ~1e-9: compare
+            # it only where the cosines are actually separated.
+            spread = unbatched[column.replace("target_top1", "cos_spread")]
+            separated = spread.to_numpy(dtype=float) > 1e-6
+            assert (batched.loc[separated, column] == unbatched.loc[separated, column]).all()
+        elif batched[column].dtype.kind in "fi":
+            np.testing.assert_allclose(batched[column].to_numpy(dtype=float),
+                                       unbatched[column].to_numpy(dtype=float),
+                                       atol=1e-5, rtol=0, equal_nan=True, err_msg=column)
+        else:
+            assert (batched[column] == unbatched[column]).all(), column
+
+
+@pytest.mark.parametrize("cumulative", [False, True])
+def test_batched_arms_reproduce_one_forward_per_arm(tiny, cumulative):
+    kw = dict(layers=[0, 1, 2], alphas=(0.5, 1.0), cumulative=cumulative)
+    batched = _run(tiny, batch_arms=True, **kw)
+    unbatched = _run(tiny, batch_arms=False, **kw)
+    per_turn = 3 * 2 * len(EQUALISE_ARMS)        # layers x alphas x arms
+    assert len(batched) >= 2 * per_turn and len(batched) % per_turn == 0
+    _assert_same(batched, unbatched)
+
+
+@pytest.mark.parametrize("cumulative", [False, True])
+def test_batched_alpha_zero_is_still_the_identity(tiny, cumulative):
+    out = _run(tiny, layers=[0, 1], alphas=(0.0,), cumulative=cumulative, batch_arms=True)
+    np.testing.assert_allclose(out["ld_intervened"], out["ld_clean"], atol=1e-5)
+    for h in ("p1", "final"):
+        np.testing.assert_allclose(out[f"cos_target_{h}"], out[f"cos_target_{h}_clean"],
+                                   atol=1e-5)
