@@ -75,7 +75,7 @@ def _aggregate(key):
         return [
             dmc.Group([_model_select("m-rot-model", "rotation")], mb="xs"),
             C.graph("m-rot-sweep", 400),
-            dmc.Text("Single-layer sweep at α = 1. Crosses: overwriting every candidate span with its counterfactual "
+            dmc.Text("Single-layer sweep at α = 1. Crosses (click “overwrite” in the legend to show them; in Qwen they reach almost 60%): overwriting every candidate span with its counterfactual "
                      "state (reverse patch) on the rotation's formula, the reference for how much the candidate states "
                      "matter at that layer at all.", size="xs", c="dimmed", mb="sm"),
             dmc.SimpleGrid(cols={"base": 1, "md": 2}, children=[

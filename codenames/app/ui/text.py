@@ -508,4 +508,8 @@ RESULTS_NOTES = {
     "patching": "The hint's tokens carry the effect early, p_read late (restoring direction).",
     "rotation": "Equalising the cosines at one layer removes a few percent of LD at most; the matched control "
                 "almost nothing.",
+    "cumulative": "Equalise re-imposed at every layer from the start layer onward (solid) against equalise at "
+                  "the start layer only (pale), beside a control matched layer by layer for distance. Held from "
+                  "the first peak it removes several times its single-layer value; held from the second peak, "
+                  "little more than the control.",
 }

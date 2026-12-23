@@ -334,7 +334,49 @@ def rotation_aggregates(rot: Dict[str, pd.DataFrame], spec: ModelSpec, output_di
         out["key_numbers"] = [{"key": r.key, "value": T.rnd(r.value, 6), "lo": T.rnd(r.lo, 6),
                                "hi": T.rnd(r.hi, 6), "source": r.source}
                               for r in keys.itertuples(index=False)]
+    if "sweep" in rot:
+        ow = overwrite_reference(rot["sweep"], spec, output_dir, n_boot_small)
+        if ow:
+            out["overwrite"] = ow
     return out
+
+
+def overwrite_reference(sweep: pd.DataFrame, spec: ModelSpec, output_dir: str,
+                        n_boot: int) -> Optional[Dict[str, object]]:
+    """The paper's overwrite reference: the share of the logit difference removed when every
+    candidate span is replaced by its corrupted-run state (untested grid, noise direction,
+    role cand_all), put on the rotation's scale: ratio of sums over turns,
+    sum(effect_i * D_i) / sum(D_i), with D_i = LD_clean - LD_corrupt from the rotation sweep,
+    on the turns present in both runs (NUMBERS.md, "Overwrite reference")."""
+    p = os.path.join(output_dir, f"{spec.key}_outputs",
+                     f"{spec.key}_causal_effects_grid_counterfactual_untested_{CONDITION}_noise.parquet")
+    if not os.path.exists(p):
+        return None
+    g = pd.read_parquet(p, columns=["row_id", "layer", "role", "effect"])
+    g = g[g["role"] == "cand_all"]
+    d = (sweep.drop_duplicates("row_id").set_index("row_id")
+         .eval("ld_clean - ld_corrupt").rename("D"))
+    g = g.join(d, on="row_id", how="inner").dropna(subset=["effect", "D"])
+    if g.empty:
+        return None
+    ids = np.sort(g["row_id"].unique())
+    rng = np.random.default_rng(SEED)
+    draws = [rng.choice(len(ids), len(ids)) for _ in range(n_boot)]
+    layers, mean, lo, hi = [], [], [], []
+    for L, x in g.groupby("layer"):
+        x = x.set_index("row_id").reindex(ids)
+        num, den = (x["effect"] * x["D"]).to_numpy(), x["D"].to_numpy()
+        ok = ~np.isnan(num)
+        val = 100 * num[ok].sum() / den[ok].sum()
+        bs = []
+        for b in draws:
+            nb, db = num[b], den[b]
+            m = ~np.isnan(nb)
+            bs.append(100 * nb[m].sum() / db[m].sum())
+        layers.append(int(L)); mean.append(T.rnd(val, 4))
+        lo.append(T.rnd(np.percentile(bs, 2.5), 4)); hi.append(T.rnd(np.percentile(bs, 97.5), 4))
+    return {"role": "cand_all", "unit": "percent", "n_turns": int(len(ids)), "n_boot": n_boot,
+            "layers": layers, "cand_all": mean, "lo": lo, "hi": hi}
 
 
 _ROT_COLS = ("cos_target_before", "cos_target_after", "cos_donor_before", "cos_donor_after",

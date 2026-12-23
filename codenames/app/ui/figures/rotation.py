@@ -204,7 +204,10 @@ def sweep_curves(agg: dict, peaks: Sequence[int], mode: str = "light", arms: Seq
                                  marker=dict(size=4), hovertemplate="%{y:.2f}%<extra>" + a + "</extra>"))
     ow = rot.get("overwrite")
     if ow and ow.get("cand_all"):
-        fig.add_trace(go.Scatter(x=ow["layers"], y=ow["cand_all"], mode="markers", name="overwrite all candidate spans",
+        # Off until clicked in the legend: the overwrite reference reaches almost 60% in Qwen and would
+        # flatten the equalise curve it is meant to be read against.
+        fig.add_trace(go.Scatter(x=ow["layers"], y=ow["cand_all"], mode="markers", visible="legendonly",
+                                 name="overwrite all candidate spans (click to toggle)",
                                  marker=dict(symbol="x", size=11, color=theme.ink(mode)),
                                  hovertemplate="overwrite reference %{y:.2f}%<extra></extra>"))
     fig.add_hline(y=0, line=dict(color=theme.muted(mode), width=1))

@@ -77,7 +77,7 @@ def _pending(key: str, info: dict, agg: dict) -> List[str]:
         why = (cum.get("displacement_control_note") or "").split(";")[0]
         out.append("Cumulative rotation: this run's displacement control is not distance-matched"
                    + (f" ({why})" if why else "") + "; the matched-control rerun is pending.")
-    if rot.get("sweep"):
+    if rot.get("sweep") and not rot.get("overwrite"):
         out.append("The overwrite reference (all candidate spans reverse-patched) is quoted in the paper but "
                    "not in this bundle.")
     return out
@@ -238,9 +238,11 @@ def _rotation(rot: dict, layers, peaks, pat: Optional[dict]) -> Optional[dict]:
                                                                   for v in r["horizon_layer"]],
                                          share=share, n=r["n"])
         out["persistence"] = pers or None
-    # The paper's overwrite reference (all candidate spans reverse-patched; mean
-    # of per-turn effects) is not in the bundle. The bundle's cand_all removing
-    # curve is a different statistic, so it is not substituted here.
+    # The paper's overwrite reference (all candidate spans reverse-patched), already on the
+    # rotation's ratio-of-sums scale in percent (bundle.overwrite_reference).
+    ow = rot.get("overwrite")
+    out["overwrite"] = (dict(layers=ow["layers"], cand_all=ow["cand_all"], lo=ow["lo"], hi=ow["hi"])
+                        if ow else None)
     return out
 
 

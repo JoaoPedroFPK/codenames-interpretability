@@ -41,6 +41,11 @@ def layout(params: dict):
             dmc.Title("Dose response", order=5, mt="sm"),
             C.graph("r-dose", 360),
         ]),
+        _card("Holding the cosines equal over depth", text.RESULTS_NOTES["cumulative"], [
+            dmc.SimpleGrid(cols={"base": 1, "md": max(1, len(rotated))}, children=[
+                html.Div([dmc.Text(m["label"], fw=600, size="sm"), C.graph(f"r-cum-{m['key']}", 360)]) for m in rotated
+            ]),
+        ]),
         dmc.Paper([dmc.Title("Pending and not run", order=4, mb="xs")] +
                   [dmc.Text([html.B(m["short"] + ": "), p], size="sm", className="cn-pending", mb=6)
                    for m in pend for p in m["pending"]], withBorder=True, p="md", radius="md"),
@@ -81,6 +86,10 @@ def register(app):
                 info = data.model_info(key)
                 return F_rot.sweep_curves(data.aggregates(key), info["peaks"], mode,
                                           arms=["equalise", "displacement"], height=380)
+
+            @app.callback(Output(f"r-cum-{key}", "figure"), Input("theme", "data"))
+            def _c(mode, key=key):
+                return F_rot.cumulative_bars(data.aggregates(key), mode)
 
     @app.callback(Output("r-dose", "figure"), Input("theme", "data"))
     def _dose(mode):

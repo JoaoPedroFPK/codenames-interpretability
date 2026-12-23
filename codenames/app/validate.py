@@ -198,6 +198,11 @@ def expected_checks() -> List[tuple]:
         lambda a, f: a["rotation"]["cum"]["displacement_control_valid"])
     add("qwen", "cumulative displacement control valid (distance-matched)", True, 0,
         lambda a, f: a["rotation"]["cum"]["displacement_control_valid"])
+    # overwrite reference (all candidate spans, ratio of sums, percent)
+    for m, layer, v in (("mistral", 5, 1.40), ("mistral", 7, 4.89), ("mistral", 23, 2.14),
+                        ("qwen", 9, 7.60), ("qwen", 22, 24.42)):
+        add(m, f"overwrite reference cand_all L{layer} (%)", v, 0.005,
+            lambda a, f, L=layer: a["rotation"]["overwrite"]["cand_all"][a["rotation"]["overwrite"]["layers"].index(L)])
     # persistence (single-layer equalise at the start layer)
     for m, layer, key, h, v, tol in (
             ("mistral", 5, "spread", "p1", .0225, H4), ("mistral", 5, "spread_clean", "p1", .0482, H4),
