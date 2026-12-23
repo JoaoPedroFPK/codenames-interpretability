@@ -177,3 +177,18 @@ def test_untested_grid_runs_in_the_noise_direction_with_its_own_files(tiny, tmp_
     assert "cand_all" in set(grid["role"]) and (grid["direction"] == "noise").all()
     assert (out / "qwen_causal_nulls_counterfactual_untested_no_social_noise.parquet").exists()
     assert not (out / "qwen_causal_effects_grid_counterfactual_untested_no_social.parquet").exists()
+
+
+def test_cumulative_displacement_moves_as_far_as_equalise_did(tiny):
+    # The control replays the distances equalise moved, layer by layer, on its
+    # own trajectory; recomputing "what equalise would do" on states it never
+    # equalises would make a full-size move at every layer instead.
+    cum = _run(tiny, layers=[0], alphas=(1.0,), cumulative=True)
+    moved = cum.pivot_table(index="row_id", columns="arm", values="moved_total")
+    np.testing.assert_allclose(moved["displacement"], moved["equalise"], rtol=1e-3)
+
+
+def test_single_layer_displacement_moves_as_far_as_equalise(tiny):
+    out = _run(tiny, layers=[1], alphas=(1.0,))
+    moved = out.pivot_table(index="row_id", columns="arm", values="moved_total")
+    np.testing.assert_allclose(moved["displacement"], moved["equalise"], rtol=1e-6)

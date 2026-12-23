@@ -182,9 +182,10 @@ def displacement_matched_rotation(
     vectors: Mapping[str, np.ndarray],
     hint: np.ndarray,
     *,
-    reference: Mapping[str, np.ndarray],
+    reference: Optional[Mapping[str, np.ndarray]] = None,
     seed: int = 2026,
     order: Optional[Sequence[str]] = None,
+    distances: Optional[Mapping[str, float]] = None,
 ) -> Dict[str, np.ndarray]:
     """Move each candidate as far as ``reference`` did, without changing its angle.
 
@@ -193,7 +194,13 @@ def displacement_matched_rotation(
     orthogonal to the hint, so ``|v' - v|`` matches and ``cos(v', hint)`` does
     not move. This is the arm that separates "the geometry mattered" from "a
     perturbation of that size mattered".
+
+    ``distances`` gives the displacement norm per candidate directly, in place
+    of ``reference``; the cumulative mode uses it to reproduce, layer by layer,
+    the distances the primary arm actually moved on its own trajectory.
     """
+    if (reference is None) == (distances is None):
+        raise ValueError("pass exactly one of reference and distances")
     rng = np.random.default_rng(seed)
     u = _unit(hint)
     names = list(order) if order is not None else list(vectors)
@@ -202,8 +209,10 @@ def displacement_matched_rotation(
     for name in names:
         v = np.asarray(vectors[name], dtype=np.float64)
         n = float(np.linalg.norm(v))
-        target = np.asarray(reference[name], dtype=np.float64)
-        distance = float(np.linalg.norm(target - v))
+        if distances is not None:
+            distance = float(distances.get(name, 0.0))
+        else:
+            distance = float(np.linalg.norm(np.asarray(reference[name], dtype=np.float64) - v))
         if n < _TINY or distance < _TINY:
             out[name] = v.copy()
             continue

@@ -596,7 +596,11 @@ def run_equalise_stage(
                 arms = {arm: _arm_vectors(arm, candidates, hint_vec, alpha=float(alpha),
                                           target=target, donor=donor, seed=seed)
                         for arm in EQUALISE_ARMS}
+                # Per (layer, candidate) distances equalise moved, replayed by
+                # the displacement control in the cumulative mode.
+                realised: Dict = {}
                 for arm in EQUALISE_ARMS:
+                    moved = [0.0]
                     positions, values = _rotated_sites(hidden, spans, arms[arm])
                     if not positions:
                         continue
@@ -607,7 +611,10 @@ def run_equalise_stage(
                             if cumulative:
                                 hook = _geometry_hook(
                                     spans, hint_span, arm, alpha=float(alpha),
-                                    target=target, donor=donor, seed=seed)
+                                    target=target, donor=donor, seed=seed, layer_index=j,
+                                    record=realised if arm == "equalise" else None,
+                                    distances=realised if arm == "displacement" else None,
+                                    moved=moved)
                             else:
                                 hook = patch_hook(positions,
                                                   torch.stack(values).to(hidden.dtype))
@@ -635,6 +642,10 @@ def run_equalise_stage(
                         "cos_pool_mean_before": pool_mean,
                         "cumulative": bool(cumulative),
                         "layer_last": int(hooked[-1]),
+                        # Total distance the pooled candidates were moved,
+                        # summed over hooked layers and candidates.
+                        "moved_total": (moved[0] if cumulative else
+                                        sum(_moved(candidates, arms[arm]).values())),
                     }
                     row.update(_persistence(states, cache, layer, hint_span, spans,
                                             target, donor))
@@ -701,14 +712,30 @@ def _arm_vectors(arm: str, candidates, hint_vec, *, alpha: float, target: str,
     raise ValueError(f"unknown equalise arm {arm!r}")
 
 
+def _moved(old, new) -> Dict[str, float]:
+    """Per-candidate displacement norm between two pooled geometries."""
+    return {w: float(np.linalg.norm(np.asarray(new[w], dtype=np.float64)
+                                    - np.asarray(old[w], dtype=np.float64))) for w in new}
+
+
 def _geometry_hook(spans, hint_span, arm: str, *, alpha: float, target: str,
-                   donor: str, seed: int):
+                   donor: str, seed: int, layer_index: int,
+                   record: Optional[Dict] = None, distances: Optional[Dict] = None,
+                   moved: Optional[List[float]] = None):
     """Forward hook that re-imposes ``arm`` on the states the module emits.
 
     Unlike ``patch_hook`` it writes no precomputed values: it pools the
     current (possibly already intervened) candidate and hint states, asks the
     arm for the new geometry, and moves every token of each span by its span's
     displacement, exactly as ``_rotated_sites`` does for a single layer.
+
+    ``record`` collects, per ``(layer_index, candidate)``, how far this arm
+    moved each pooled candidate; ``distances`` replays such a record. The
+    displacement control is driven from the equalise arm's record, because
+    recomputing "what equalise would do" on the control's own states would
+    ask for a full-size move at every layer (the control never equalises),
+    while equalise itself makes one full move and then small corrections.
+    ``moved`` accumulates the total distance applied, for the output row.
     """
     import torch
 
@@ -719,8 +746,18 @@ def _geometry_hook(spans, hint_span, arm: str, *, alpha: float, target: str,
         hint_vec = current[hint_span[0]:hint_span[1]].mean(0).double().cpu().numpy()
         candidates = _pooled_spans(current, spans)
         if target in candidates and donor in candidates:
-            new = _arm_vectors(arm, candidates, hint_vec, alpha=alpha, target=target,
-                               donor=donor, seed=seed)
+            if arm == "displacement" and distances is not None:
+                new = displacement_matched_rotation(
+                    candidates, hint_vec, seed=seed, order=sorted(candidates),
+                    distances={w: distances.get((layer_index, w), 0.0) for w in candidates})
+            else:
+                new = _arm_vectors(arm, candidates, hint_vec, alpha=alpha, target=target,
+                                   donor=donor, seed=seed)
+            step = _moved(candidates, new)
+            if record is not None:
+                record.update({(layer_index, w): d for w, d in step.items()})
+            if moved is not None:
+                moved[0] += sum(step.values())
             positions, values = _rotated_sites(current, spans, new)
             for position, value in zip(positions, values):
                 hidden[:, position, :] = value.to(hidden.dtype)
