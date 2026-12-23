@@ -225,3 +225,34 @@ def test_cli_triangulation_forwards_models(tmp_path, monkeypatch):
              "--lens-dir", str(tmp_path / "lens"),
              "--out", str(tmp_path / "A_llama.pdf")])
     assert seen["models"] == ("llama",)
+
+
+def _sweep(n_turns=40, n_layers=9, seed=0):
+    rng = np.random.default_rng(seed)
+    rows = []
+    for r in range(n_turns):
+        clean, corrupt = 10 + rng.normal(), -5 + rng.normal()
+        for l in range(n_layers):
+            for arm, drop in (("equalise", 0.3), ("displacement", 0.0)):
+                rows.append({"row_id": r, "layer": l, "arm": arm, "ld_clean": clean,
+                             "ld_corrupt": corrupt, "ld_intervened": clean - drop})
+    return pd.DataFrame(rows)
+
+
+def test_rotation_curve_is_the_ratio_of_sums_in_percent():
+    from codenames.analysis.paper_figures import rotation_curve
+    sw = _sweep()
+    eq = rotation_curve(sw, "equalise", n_boot=200)
+    x = sw[(sw.arm == "equalise") & (sw.layer == 3)]
+    expect = 100 * (x.ld_clean - x.ld_intervened).sum() / (x.ld_clean - x.ld_corrupt).sum()
+    got = eq.set_index("layer").loc[3]
+    assert got["effect"] == pytest.approx(expect)
+    assert got["lo"] <= got["effect"] <= got["hi"]
+    assert rotation_curve(sw, "displacement", n_boot=50)["effect"].abs().max() == pytest.approx(0)
+
+
+def test_fig_rotation_runs(tmp_path):
+    from codenames.analysis.paper_figures import fig_rotation
+    out = fig_rotation(_conc(), _lens_curves(), {"mistral": _sweep(), "qwen": _sweep(seed=1)},
+                       out_path=tmp_path / "rot.pdf", models=("mistral", "qwen"), n_boot=50)
+    assert out.exists() and out.stat().st_size > 0

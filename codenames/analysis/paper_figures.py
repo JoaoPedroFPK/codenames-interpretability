@@ -689,6 +689,111 @@ def fig_triangulation(conc_by_layer: pd.DataFrame, lens_curves: pd.DataFrame,
 
 
 # ---------------------------------------------------------------------------
+# Rotation: similarity over depth above the effect of equalising it
+# ---------------------------------------------------------------------------
+
+def rotation_curve(sweep: pd.DataFrame, arm: str, *, n_boot: int = 2000,
+                   seed: int = 2026) -> pd.DataFrame:
+    """Per-layer share of the logit difference removed by one rotation arm, in
+    percent: ratio of sums over turns, 100 * sum(LD_clean - LD_int) /
+    sum(LD_clean - LD_corrupt), with a turn bootstrap (the paper's estimator,
+    NUMBERS.md). Turns are resampled jointly across layers."""
+    x = sweep[sweep["arm"] == arm]
+    num = (x.assign(v=x["ld_clean"] - x["ld_intervened"])
+           .pivot_table(index="row_id", columns="layer", values="v"))
+    den = (x.assign(v=x["ld_clean"] - x["ld_corrupt"])
+           .pivot_table(index="row_id", columns="layer", values="v"))
+    N, D = num.to_numpy(), den.to_numpy()
+    ok = np.isfinite(N) & np.isfinite(D)
+    N, D = np.where(ok, N, 0.0), np.where(ok, D, 0.0)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(N), size=(n_boot, len(N)))
+    boot = 100 * N[idx].sum(axis=1) / D[idx].sum(axis=1)
+    return pd.DataFrame({"layer": num.columns.astype(int),
+                         "effect": 100 * N.sum(axis=0) / D.sum(axis=0),
+                         "lo": np.percentile(boot, 2.5, axis=0),
+                         "hi": np.percentile(boot, 97.5, axis=0)})
+
+
+def fig_rotation(conc_by_layer: pd.DataFrame, lens_curves: pd.DataFrame,
+                 sweeps: Dict[str, pd.DataFrame], *, out_path: os.PathLike,
+                 models: Sequence[str] = ("mistral", "qwen", "llama"),
+                 pooling: str = "mean", condition: str = "no_social",
+                 null_model: str = DECODER_NULL, n_boot: int = 2000) -> Path:
+    """Two rows, one column per decoder on an absolute layer axis. Top: cosine
+    top-1 g(l) (grey) with the two peaks marked, and the raw lens at p_read
+    (model colour) over the random-init lens band. Bottom: percentage of the
+    logit difference removed by equalising the hint-to-candidate cosines at
+    one layer (model colour, 95% band) and by the matched control (grey),
+    with the peak layers as vertical rules."""
+    plt = _paper_fig((PAPER_W, 2.9))
+    fig, axes = plt.subplots(2, len(models), figsize=(PAPER_W, 2.9), sharex="col",
+                             sharey="row", gridspec_kw={"height_ratios": [1, 1.15]})
+    axes = np.asarray(axes).reshape(2, len(models))
+    conc = conc_by_layer[(conc_by_layer["pooling"] == pooling)
+                         & (conc_by_layer["condition"] == condition)]
+    null = lens_curves[(lens_curves["model"] == null_model) & (lens_curves["lens"] == "raw")]
+    for j, m in enumerate(models):
+        s = model_style(m)
+        top, bot = axes[0, j], axes[1, j]
+        g = conc[conc["model"] == m].sort_values("layer")
+        gx, gy = g["layer"].to_numpy(), g["top1_accuracy"].to_numpy()
+        h = find_humps(gy)
+        peaks = [gx[h[k]] for k in ("hump1", "hump2") if h.get(k) is not None]
+        if not null.empty:
+            top.axhspan(float(null["top1"].min()), float(null["ci_hi"].max()), color="#888888",
+                        alpha=0.18, lw=0, zorder=0, label="random-init lens" if j == 0 else None)
+        top.plot(gx, gy, color="#9a9a9a", lw=1.1, marker="o", markersize=1.6,
+                 label="cosine top-1 $g(\\ell)$" if j == 0 else None, zorder=2)
+        L = lens_curves[(lens_curves["model"] == m) & (lens_curves["lens"] == "raw")].sort_values("layer")
+        if not L.empty:
+            top.fill_between(L["layer"], L["ci_lo"], L["ci_hi"], color=s["color"], alpha=0.18, lw=0)
+            top.plot(L["layer"], L["top1"], color=s["color"], lw=1.1, marker=s["marker"],
+                     markersize=1.8, label="lens at $p_{read}$" if j == 0 else None, zorder=3)
+        top.set_ylim(0, 0.85)
+        top.set_title(s["label"], fontsize=7, pad=2)
+        sw = sweeps.get(m)
+        bot.axhline(0, color="#444444", lw=0.5, zorder=1)
+        if sw is not None:
+            ctl = rotation_curve(sw, "displacement", n_boot=n_boot)
+            eq = rotation_curve(sw, "equalise", n_boot=n_boot)
+            bot.fill_between(eq["layer"], eq["lo"], eq["hi"], color=s["color"], alpha=0.22, lw=0)
+            bot.plot(eq["layer"], eq["effect"], color=s["color"], lw=1.1, marker=s["marker"],
+                     markersize=1.8, label="equalise the cosines" if j == 0 else None, zorder=3)
+            bot.plot(ctl["layer"], ctl["effect"], color="#7a7a7a", lw=0.9, ls="--",
+                     label="matched control" if j == 0 else None, zorder=2)
+        for ax in (top, bot):
+            for x in peaks:
+                ax.axvline(x, color="#9a9a9a", lw=0.6, ls=":", zorder=1)
+        for k, x in enumerate(peaks):
+            top.annotate(f"peak {k + 1}", (x, 0.85), xytext=(2, -2), textcoords="offset points",
+                         ha="left", va="top", fontsize=5.2, color="#666666")
+        bot.set_xlabel("Layer")
+        bot.set_xlim(-0.5, int(gx.max()) + 0.5)
+        _letter(top, "abc"[j])
+    axes[0, 0].set_ylabel("top-1 fraction")
+    axes[1, 0].set_ylabel("logit difference\nremoved (%)")
+    # Lens and equalise are drawn in each model's colour, so the legend names
+    # them with neutral proxies and says which row they are in.
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    handles = [Patch(color="#888888", alpha=0.18, label="random-init lens"),
+               Line2D([], [], color="#9a9a9a", lw=1.1, marker="o", markersize=2,
+                      label="cosine top-1 $g(\\ell)$"),
+               Line2D([], [], color="#333333", lw=1.1, label="lens at $p_{read}$ (top, model colour)"),
+               Line2D([], [], color="#333333", lw=1.1,
+                      label="equalise the cosines (bottom, model colour; 95% band)"),
+               Line2D([], [], color="#7a7a7a", lw=0.9, ls="--", label="matched control")]
+    _top_legend(fig, handles, ncol=3)
+    fig.tight_layout(rect=(0, 0, 1, 0.9), h_pad=0.4)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -698,7 +803,7 @@ def _read(path: str) -> Optional[pd.DataFrame]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--fig", required=True, choices=("geometry", "lens", "causal", "triangulation"))
+    ap.add_argument("--fig", required=True, choices=("geometry", "lens", "causal", "triangulation", "rotation"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--analysis-dir", default="output/analysis")
     ap.add_argument("--lens-dir", default="output/lens_analysis")
@@ -790,6 +895,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             effects, out_path=a.out, models=tuple(a.models.split(",")),
             pooling=a.pooling, condition=a.condition,
             shuffle=_read(os.path.join(a.lens_dir, f"lens_shuffle_control_answer_{a.condition}.csv")))
+        print(f"wrote {out}")
+    elif a.fig == "rotation":
+        models = tuple(a.models.split(","))
+        sweeps = {}
+        for m in models:
+            pq = os.path.join("output", f"{m}_outputs",
+                              f"{m}_causal_equalise_sweep_{a.condition}.parquet")
+            if not os.path.exists(pq):
+                raise SystemExit(f"--fig rotation: {pq} is missing")
+            sweeps[m] = pd.read_parquet(pq, columns=["row_id", "layer", "arm", "ld_clean",
+                                                     "ld_corrupt", "ld_intervened"])
+        out = fig_rotation(
+            _read(os.path.join(a.analysis_dir, "analysis_concordance_by_layer.csv")),
+            _read(os.path.join(a.lens_dir, f"lens_curves_answer_{a.condition}.csv")),
+            sweeps, out_path=a.out, models=models, pooling=a.pooling, condition=a.condition)
         print(f"wrote {out}")
     return 0
 
