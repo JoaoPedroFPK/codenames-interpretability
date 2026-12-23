@@ -298,7 +298,7 @@ def fig_lens(curves: pd.DataFrame, shuffle: pd.DataFrame, conc_by_layer: pd.Data
     handles = [
         Line2D([0], [0], color="#333333", ls="-", lw=1.1, label="raw lens at $p_{read}$"),
         Line2D([0], [0], color="#333333", ls="--", lw=1.1, label="tuned lens at $p_{read}$"),
-        Line2D([0], [0], color="#9a9a9a", lw=1.0, marker="o", markersize=2, label="cosine $g(\\ell)$ (humps $\\blacktriangledown$)"),
+        Line2D([0], [0], color="#9a9a9a", lw=1.0, marker="o", markersize=2, label="cosine $g(\\ell)$ (peaks $\\blacktriangledown$)"),
         Patch(facecolor="#888888", alpha=0.25, label="random-init decoder"),
         Line2D([0], [0], color="#444444", ls=":", lw=0.6, label="shuffled labels, 97.5th pct"),
     ]
@@ -323,9 +323,9 @@ ROLE_STYLE = {
     "cand_target": {"label": "candidate (target)",  "color": OKABE_ITO["sky_blue"],       "marker": "v"},
     "cand_donor":  {"label": "candidate (donor)",   "color": OKABE_ITO["orange"],         "marker": "s"},
     "generation":  {"label": "answer positions",    "color": OKABE_ITO["reddish_purple"], "marker": "D"},
-    "scaffold":    {"label": "scaffold (before $p_{read}$)", "color": OKABE_ITO["vermillion"], "marker": "P"},
+    "scaffold":    {"label": "generated tokens before $p_{read}$", "color": OKABE_ITO["vermillion"], "marker": "P"},
     "p_read":      {"label": "$p_{read}$ alone",    "color": "#000000",                   "marker": "X"},
-    "final":       {"label": "generating position", "color": OKABE_ITO["blue"],           "marker": "^"},
+    "final":       {"label": "last prompt token", "color": OKABE_ITO["blue"],           "marker": "^"},
 }
 # Prompt positions the original grid left out (``causal-patch --grid --roles
 # untested``). Drawn only when such a run is merged in (``--grid-merge-suffixes``);
@@ -339,7 +339,7 @@ ROLE_STYLE.update({
     "list_end":      {"label": "end of list",          "color": "#262626", "marker": "d"},
     "question_tail": {"label": "template before $p_{gen}$", "color": "#595959", "marker": "p"},
 })
-NULL_STYLE = {"label": "random site (count-matched)", "color": "#888888"}
+NULL_STYLE = {"label": "random-position baseline (count-matched)", "color": "#888888"}
 
 
 def confirmatory_curve(effects: pd.DataFrame, *, width: int = 1, n_boot: int = 2000,
@@ -510,14 +510,14 @@ def fig_causal(per_model: Dict[str, tuple], conc_by_layer: pd.DataFrame,
                 if r is not None:
                     lo = int(g["layer"].iloc[r[0]]); hi = int(g["layer"].iloc[r[1]])
                     ax_c.axvspan(lo - 0.5, hi + 0.5, color="#e4e4e4", lw=0, zorder=0)
-                    ax_c.annotate("cosine hump", ((lo + hi) / 2, 1.02), fontsize=5, ha="center",
+                    ax_c.annotate("cosine peak", ((lo + hi) / 2, 1.02), fontsize=5, ha="center",
                                   va="bottom", color="#666666")
         if m in emergence:
             ax_c.axvline(emergence[m], color=s["color"], lw=0.7, ls="-.", zorder=1)
             # vertical, just right of the line at mid-height: the band the
             # curves leave clear in both decoders (bottom-right label was
             # hidden under the inert curves or clipped at the axis edge)
-            ax_c.annotate(f"lens emergence L{emergence[m]}", (emergence[m], 0.43),
+            ax_c.annotate(f"lens at 90% of final, L{emergence[m]}", (emergence[m], 0.43),
                           xytext=(2, 0), textcoords="offset points", fontsize=5,
                           color=s["color"], ha="left", va="center", rotation=90)
         skip = redundant_roles(cur) if m in grids else set()
@@ -611,8 +611,8 @@ def fig_triangulation(conc_by_layer: pd.DataFrame, lens_curves: pd.DataFrame,
             ax.plot(gx, gy, color="#9a9a9a", lw=1.1, marker="o", markersize=1.8,
                     label="cosine $g(\\ell)$", zorder=2)
             h = find_humps(gy)
-            marks = [("hump 1", h["hump1"]), ("trough", h["trough"]),
-                     ("hump 2", h["hump2"]), ("output", len(gy) - 1)]
+            marks = [("peak 1", h["hump1"]), ("trough", h["trough"]),
+                     ("peak 2", h["hump2"]), ("output", len(gy) - 1)]
             for name, i in marks:
                 if i is None:
                     continue
