@@ -379,16 +379,20 @@ def redundant_roles(cur: pd.DataFrame, tol: float = 1e-9) -> set:
 
 
 def grid_curve(grid: pd.DataFrame, nulls: pd.DataFrame, *, width: int = 1,
-               n_boot: int = 2000, seed: int = 2026) -> tuple:
+               n_boot: int = 2000, seed: int = 2026, min_turns: int = 30) -> tuple:
     """``(curve, null_band)`` for the role x layer grid (``causal-patch --grid``).
 
     ``curve`` is ``confirmatory_curve`` over every grid role; ``null_band`` is
     the per-layer mean of the matched random-site null pooled over token
     counts (one value per turn: the mean over that turn's null draws), with a
     turn-bootstrap CI. NaN cells (roles absent from a turn) are dropped and the
-    surviving count ``n`` reported.
+    surviving count ``n`` reported. A role present on fewer than ``min_turns``
+    turns at every layer (Llama's scaffold: the answer opens with the word) is
+    left out rather than drawn from a handful of turns.
     """
     curve = confirmatory_curve(grid, width=width, n_boot=n_boot, seed=seed)
+    keep = curve.groupby("role")["n"].transform("max") >= min_turns
+    curve = curve[keep].reset_index(drop=True)
     rng = np.random.default_rng(seed)
     d = nulls[(nulls["width"] == width) & np.isfinite(nulls["effect"])]
     # A merged grid (causal.grid.merge_grid_runs) carries the nulls of every
@@ -478,8 +482,12 @@ def fig_causal(per_model: Dict[str, tuple], conc_by_layer: pd.DataFrame,
     for row, (m, (scan, effects)) in zip(axes, per_model.items()):
         ax_h, ax_c = row
         s = model_style(m)
-        # heatmap of the screening scan ------------------------------------
-        grid = np.clip(np.asarray(scan, dtype=float), 0, scan_clip)
+        # heatmap of the screening scan (absent for a model patched only on
+        # the grid; the curves layout draws it nowhere) ---------------------
+        if scan is None and layout != "curves":
+            raise ValueError(f"{m}: no attribution scan; use --layout curves")
+        grid = np.clip(np.asarray(scan if scan is not None else np.zeros((1, len(ROLES))),
+                                  dtype=float), 0, scan_clip)
         shown = [i for i, r in enumerate(ROLES) if r not in ("prefix",)]
         im = ax_h.imshow(grid[:, shown], aspect="auto", origin="lower",
                          cmap="Blues", vmin=0, vmax=scan_clip)
@@ -549,7 +557,8 @@ def fig_causal(per_model: Dict[str, tuple], conc_by_layer: pd.DataFrame,
         what = "necessity" if direction == "noise" else "real patches"
         title = (f"{what}, every role at every layer" if m in grids
                  else "real patches at the top-scan site per layer")
-        ax_c.set_title(f"{s['label']}: {title}", fontsize=6, pad=2, loc="right")
+        ax_c.set_title(s["label"] if layout == "curves" and n > 2 else f"{s['label']}: {title}",
+                       fontsize=6, pad=2, loc="right")
         # The grid legend has 8 entries; the only empty region of a grid
         # panel is the right-centre band (between the saturated answer
         # curves above and the inert candidate curves below).
@@ -854,15 +863,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         per_model, grids = {}, {}
         for m in a.models.split(","):
             base = os.path.join("output", f"{m}_outputs")
-            scan = np.load(os.path.join(base, f"{m}_causal_scan_counterfactual_{a.condition}.npy"))
-            eff = pd.read_parquet(os.path.join(
-                base, f"{m}_causal_effects_counterfactual_{a.condition}.parquet"))
-            per_model[m] = (scan, eff)
             dsuf = "" if a.grid_direction == "denoise" else f"_{a.grid_direction}"
             g = os.path.join(base, f"{m}_causal_effects_grid_counterfactual_{a.condition}{dsuf}.parquet")
             nl = os.path.join(base, f"{m}_causal_nulls_counterfactual_{a.condition}{dsuf}.parquet")
             if not a.no_grid and os.path.exists(g) and os.path.exists(nl):
                 grids[m] = load_merged_grid(base, m, a.condition, dsuf, a.grid_merge_suffixes)
+            scan_p = os.path.join(base, f"{m}_causal_scan_counterfactual_{a.condition}.npy")
+            if not os.path.exists(scan_p) and a.layout == "curves" and m in grids:
+                per_model[m] = (None, None)     # grid-only model (no screening scan)
+                continue
+            scan = np.load(scan_p)
+            eff = pd.read_parquet(os.path.join(
+                base, f"{m}_causal_effects_counterfactual_{a.condition}.parquet"))
+            per_model[m] = (scan, eff)
         emergence = {kv.split("=")[0]: int(kv.split("=")[1]) for kv in a.emergence.split(",") if kv}
         out = fig_causal(per_model,
                          _read(os.path.join(a.analysis_dir, "analysis_concordance_by_layer.csv")),
