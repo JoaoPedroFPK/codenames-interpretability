@@ -178,6 +178,17 @@ def _orthogonal_direction(
     raise ValueError("no direction orthogonal to the hint and the candidate")
 
 
+def _direction_orthogonal_to(d: np.ndarray, u: np.ndarray,
+                             v_perp_unit: np.ndarray) -> Optional[np.ndarray]:
+    """The unit part of ``d`` orthogonal to ``u`` and ``v_perp_unit``, or None."""
+    r = d - float(np.dot(d, u)) * u
+    r = r - float(np.dot(r, v_perp_unit)) * v_perp_unit
+    norm = float(np.linalg.norm(r))
+    if norm <= 1e-8 * max(1.0, float(np.linalg.norm(d))):
+        return None
+    return r / norm
+
+
 def displacement_matched_rotation(
     vectors: Mapping[str, np.ndarray],
     hint: np.ndarray,
@@ -186,6 +197,8 @@ def displacement_matched_rotation(
     seed: int = 2026,
     order: Optional[Sequence[str]] = None,
     distances: Optional[Mapping[str, float]] = None,
+    direction: Optional[np.ndarray] = None,
+    signs: Optional[Mapping[str, float]] = None,
 ) -> Dict[str, np.ndarray]:
     """Move each candidate as far as ``reference`` did, without changing its angle.
 
@@ -198,6 +211,16 @@ def displacement_matched_rotation(
     ``distances`` gives the displacement norm per candidate directly, in place
     of ``reference``; the cumulative mode uses it to reproduce, layer by layer,
     the distances the primary arm actually moved on its own trajectory.
+
+    ``direction`` replaces the random direction with a given one (the
+    unrelated-word control): each candidate is rotated toward the part of
+    ``direction`` orthogonal to the hint and to the candidate's own
+    hint-orthogonal part, so it moves the same distance toward a word, with
+    every hint cosine still unchanged. If that part vanishes for a candidate
+    the random direction is used for it, so the arm is never a silent no-op.
+    ``signs`` (per candidate, +1 or -1) moves a candidate away from
+    ``direction`` instead of toward it; the unrelated-word control passes the
+    sign of the candidate's hint-cosine change under equalise.
     """
     if (reference is None) == (distances is None):
         raise ValueError("pass exactly one of reference and distances")
@@ -225,7 +248,13 @@ def displacement_matched_rotation(
         if p < _TINY:
             out[name] = v.copy()
             continue
-        r = _orthogonal_direction(u, v_perp / p, v.shape[0], rng)
+        r = None
+        if direction is not None:
+            r = _direction_orthogonal_to(np.asarray(direction, dtype=np.float64), u, v_perp / p)
+        if r is None:
+            r = _orthogonal_direction(u, v_perp / p, v.shape[0], rng)
+        elif signs is not None and float(signs.get(name, 1.0)) < 0:
+            r = -r
 
         # Rotate the hint-orthogonal part of v toward r by the angle that puts
         # the whole vector `distance` away from where it started.

@@ -402,6 +402,11 @@ def cmd_steer(args) -> int:
     model, tokenizer, meta = _load_model(args.model)
     df = _sample(args.dataset, args.sample_size, args.seed,
                  exclude_pilot_n=getattr(args, "pilot_n", 0))
+    strategy = meta["chat_template_strategy"]
+    if getattr(args, "single_bos", False):
+        if strategy != "mistral_inst":
+            raise SystemExit("--single-bos applies to the Mistral template only")
+        strategy = "mistral_inst_1bos"
 
     if equalise:
         n_states = int(getattr(model.config, "num_hidden_layers", 0)) + 1
@@ -414,17 +419,25 @@ def cmd_steer(args) -> int:
                 if getattr(args, "cumulative", False) else "single layer")
         print(f"  equalise ({mode}) at layers {layers} of 0..{n_states - 1}, "
               f"alphas {list(alphas or (1.0,))} -> {out_path}")
+        from .stages import EQUALISE_ARMS, UNRELATED_ARMS
+        arms = EQUALISE_ARMS
+        if getattr(args, "arms", None):
+            arms = tuple(a for x in args.arms.split(",") if x.strip()
+                         for a in (UNRELATED_ARMS if x.strip() == "unrelated" else (x.strip(),)))
         out = run_equalise_stage(
             model=model, tokenizer=tokenizer, df_sample=df,
-            chat_template_strategy=meta["chat_template_strategy"],
+            chat_template_strategy=strategy,
             mode=args.condition, seed=args.seed, layers=layers,
             alphas=alphas or (1.0,),
             generation_csv=_generation_csv(args, paths),
             cumulative=bool(getattr(args, "cumulative", False)),
+            arms=arms, max_turns=getattr(args, "max_turns", None),
+            generate_tokens=int(getattr(args, "generate_tokens", 0) or 0),
         )
         out.to_parquet(out_path, index=False)
-        summary = (out[out["arm"] == "equalise"]
-                   .groupby("layer")["ld_intervened"].mean().round(3))
+        col = "correct" if getattr(args, "generate_tokens", 0) else "ld_intervened"
+        summary = (out[out["arm"].isin(["equalise", "clean"])]
+                   .groupby("layer")[col].mean().round(3))
         print(f"  {len(out)} rows over {len(layers)} layers -> {out_path}")
         print(f"  mean LD after the primary arm, by layer:\n{summary.to_string()}")
         return 0

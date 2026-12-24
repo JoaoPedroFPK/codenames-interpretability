@@ -41,7 +41,12 @@ def generate_response(
 
     generated_ids  = output_ids[0, prompt_length:]
     generated_text = tokenizer.decode(generated_ids, skip_special_tokens=True)
+    return parse_response(generated_text, prompt=prompt, candidates=candidates)
 
+
+def parse_response(generated_text: str, *, prompt: str,
+                   candidates: List[str]) -> Dict[str, object]:
+    """The first in-candidate word of a continuation (see ``generate_response``)."""
     # Extract hint to exclude from matching (instruction-tuned LMs often echo
     # the hint in quotes).
     hint_match = re.search(r'hint\s+is\s*:?\s*"([^"]+)"', prompt, re.IGNORECASE)

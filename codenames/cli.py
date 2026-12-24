@@ -1794,7 +1794,9 @@ def _make_causal_patch_parser(sp) -> argparse.ArgumentParser:
                         "confirmatory sample (spec §12.5). Pass 0 only for "
                         "smoke runs on tiny datasets.")
     p.add_argument("--window-widths", default="1,3,5",
-                   help="Contiguous layer-band widths; 1 is single-site.")
+                   help="Contiguous layer-band widths; 1 is single-site. In --grid, 0 "
+                        "patches from each layer through the last block (the "
+                        "span of the cumulative rotation).")
     p.add_argument("--validation-fraction", type=float, default=0.10,
                    help="Random grid share patched regardless of attribution score.")
     p.add_argument("--generation-csv", default=None,
@@ -1909,6 +1911,21 @@ def _make_causal_steer_parser(sp) -> argparse.ArgumentParser:
                         "output from it to the last block in one forward pass, "
                         "on the already-modified states. --layers 0 = every "
                         "layer at once. Default names get a _cum tag.")
+    p.add_argument("--arms", default=None,
+                   help="--intervention equalise: comma-separated arms (default: "
+                        "equalise,hold_target,swap,displacement). The unrelated-word "
+                        "control is unrelated_0,unrelated_1,unrelated_2; 'unrelated' "
+                        "expands to all three.")
+    p.add_argument("--max-turns", type=int, default=None,
+                   help="--intervention equalise: keep only the first N pairs of "
+                        "the draw (a subset of the same turns).")
+    p.add_argument("--generate-tokens", type=int, default=0,
+                   help="--intervention equalise: greedy-decode this many tokens per "
+                        "arm from the prompt (generation accuracy) instead of the "
+                        "teacher-forced logit readout.")
+    p.add_argument("--single-bos", action="store_true",
+                   help="Mistral only: build the prompt without the literal <s>, so "
+                        "the tokenizer's own BOS is the only one.")
     return p
 
 

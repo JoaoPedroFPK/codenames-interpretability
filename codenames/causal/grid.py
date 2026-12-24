@@ -203,6 +203,20 @@ def random_site_positions(by_role: Dict[str, List[int]], *, p_read: int,
     return sorted(eligible[i] for i in picked)
 
 
+# Width 0 is not a centred window: it patches from the layer to the LAST BLOCK
+# (hidden-state indices layer..n_states-2), the span the cumulative rotation
+# re-imposes its arm over, so the two can be compared from the same start.
+TO_LAST_BLOCK = 0
+
+
+def grid_band(layer: int, width: int, n_states: int) -> List[int]:
+    """Layers one grid cell patches: a centred window, or (width 0) the layer
+    through the last block."""
+    if int(width) == TO_LAST_BLOCK:
+        return list(range(int(layer), max(int(layer) + 1, n_states - 1)))
+    return layer_window(int(layer), int(width), n_states)
+
+
 def run_grid_stage(
     *, model, tokenizer, df_sample, chat_template_strategy, mode, seed,
     roles: Sequence[str] = GRID_ROLES, layers: str = _ALL,
@@ -362,7 +376,7 @@ def run_grid_stage(
         jobs: List[Tuple[str, object, int, int, List[int]]] = []  # kind, key, layer, width, positions
         for layer in layer_list:
             for width in window_widths:
-                band = layer_window(int(layer), int(width), len(cache))
+                band = grid_band(int(layer), int(width), len(cache))
                 for role in roles:
                     positions = positions_of.get(role)
                     if positions:

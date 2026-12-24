@@ -130,6 +130,10 @@ def build_prompt(
 
     if chat_template_strategy == "mistral_inst":
         prompt = f"<s>[INST] {instruction_body} [/INST]"
+    elif chat_template_strategy == "mistral_inst_1bos":
+        # The same template without the literal <s>: the tokenizer adds BOS,
+        # so a forward pass sees exactly one (the default above sees two).
+        prompt = f"[INST] {instruction_body} [/INST]"
     elif chat_template_strategy == "chatml":
         messages = [
             {"role": "system", "content": _CHATML_SYSTEM_MESSAGE},
@@ -167,7 +171,7 @@ def build_prompt(
     else:
         raise ValueError(
             f"Unknown chat_template_strategy: {chat_template_strategy!r}. "
-            "Expected one of: 'mistral_inst', 'chatml', 'llama3', 'raw'."
+            "Expected one of: 'mistral_inst', 'mistral_inst_1bos', 'chatml', 'llama3', 'raw'."
         )
 
     return prompt, feature_markers

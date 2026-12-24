@@ -354,3 +354,11 @@ def test_paper_figure_loader_merges_suffixed_runs(tmp_path):
     assert band["e"].iloc[0] == pytest.approx(0.1)     # the band stays the original run's
     with pytest.raises(SystemExit, match="missing"):
         load_merged_grid(str(tmp_path), "qwen", "no_social", "", "nope")
+
+
+def test_width_zero_patches_through_the_last_block():
+    from codenames.causal.grid import grid_band
+    assert grid_band(5, 0, 33) == list(range(5, 32))
+    assert grid_band(31, 0, 33) == [31]
+    assert grid_band(32, 0, 33) == [32]
+    assert grid_band(5, 3, 33) == [4, 5, 6]
