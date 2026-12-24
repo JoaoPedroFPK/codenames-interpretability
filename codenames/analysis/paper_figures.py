@@ -379,19 +379,19 @@ def redundant_roles(cur: pd.DataFrame, tol: float = 1e-9) -> set:
 
 
 def grid_curve(grid: pd.DataFrame, nulls: pd.DataFrame, *, width: int = 1,
-               n_boot: int = 2000, seed: int = 2026, min_turns: int = 30) -> tuple:
+               n_boot: int = 2000, seed: int = 2026, min_share: float = 0.05) -> tuple:
     """``(curve, null_band)`` for the role x layer grid (``causal-patch --grid``).
 
     ``curve`` is ``confirmatory_curve`` over every grid role; ``null_band`` is
     the per-layer mean of the matched random-site null pooled over token
     counts (one value per turn: the mean over that turn's null draws), with a
     turn-bootstrap CI. NaN cells (roles absent from a turn) are dropped and the
-    surviving count ``n`` reported. A role present on fewer than ``min_turns``
-    turns at every layer (Llama's scaffold: the answer opens with the word) is
+    surviving count ``n`` reported. A role present on fewer than ``min_share`` of the
+    turns of the best-covered role at every layer (Llama's scaffold: the answer opens with the word) is
     left out rather than drawn from a handful of turns.
     """
     curve = confirmatory_curve(grid, width=width, n_boot=n_boot, seed=seed)
-    keep = curve.groupby("role")["n"].transform("max") >= min_turns
+    keep = curve.groupby("role")["n"].transform("max") >= min_share * curve["n"].max()
     curve = curve[keep].reset_index(drop=True)
     rng = np.random.default_rng(seed)
     d = nulls[(nulls["width"] == width) & np.isfinite(nulls["effect"])]
