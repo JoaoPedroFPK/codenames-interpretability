@@ -5,6 +5,7 @@ from) a real unrelated clue word's state, with every hint cosine unchanged.
 """
 
 import numpy as np
+import torch
 import pandas as pd
 import pytest
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -109,3 +110,33 @@ def test_generation_readout(tiny, cumulative):
                                           suffixes=("", "_clean"))
     assert (a0["generated_text"] == a0["generated_text_clean"]).all()
     assert (rest[rest["alpha"] == 0.0]["same_as_clean"]).all()
+
+
+
+@pytest.mark.parametrize("cumulative", [False, True])
+def test_generation_hooks_act_on_the_prompt_pass(tiny, cumulative, monkeypatch):
+    """In generation mode the arm must be written into the prompt pass (the
+    tiny model's greedy text is too degenerate to show it, so the writes are
+    counted): every non-clean continuation gets at least one full-prompt write,
+    and decode steps are left alone."""
+    import codenames.causal.stages as S
+    writes = {"prompt": 0, "decode": 0}
+
+    def counting(factory):
+        def make(*a, **k):
+            inner = factory(*a, **k)
+            def hook(module, inputs, output):
+                hidden = output[0] if isinstance(output, tuple) else output
+                before = hidden.clone()
+                out = inner(module, inputs, output)
+                after = out[0] if isinstance(out, tuple) else out
+                if not torch.equal(before, after):
+                    writes["prompt" if hidden.shape[1] > 1 else "decode"] += 1
+                return out
+            return hook
+        return make
+
+    monkeypatch.setattr(S, "_geometry_hook", counting(S._geometry_hook))
+    monkeypatch.setattr(S, "_row_patch_hook", counting(S._row_patch_hook))
+    out = _run(tiny, layers=[1], alphas=(1.0,), cumulative=cumulative, generate_tokens=4)
+    assert writes["prompt"] >= 1 and writes["decode"] == 0
