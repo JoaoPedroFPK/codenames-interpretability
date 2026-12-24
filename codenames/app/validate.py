@@ -122,7 +122,14 @@ def expected_checks() -> List[tuple]:
            "qwen": [("denoise", "hint", 9, .87), ("denoise", "hint", 14, .59),
                     ("denoise", "p_read", 21, .57), ("denoise", "p_read", 24, .78),
                     ("denoise", "cand_target", 16, .26), ("noise", "cand_target", 16, .23),
-                    ("noise", "cand_donor", 16, .25), ("noise", "hint", 12, .74)]}
+                    ("noise", "cand_donor", 16, .25), ("noise", "hint", 12, .74)],
+           # Llama grids (2026-12-23, ledger "Llama main grid" entries)
+           "llama": [("denoise", "hint", 5, .905), ("denoise", "hint", 10, .426),
+                     ("denoise", "p_read", 14, .021), ("denoise", "p_read", 18, .560),
+                     ("denoise", "p_read", 22, .656), ("denoise", "cand_target", 12, .169),
+                     ("denoise", "cand_donor", 12, .175), ("noise", "hint", 5, .879),
+                     ("noise", "p_read", 22, .651), ("noise", "cand_donor", 12, .195),
+                     ("noise", "cand_all", 12, .371), ("noise", "cand_all", 22, .064)]}
     for m, items in pat.items():
         for d, role, layer, v in items:
             add(m, f"patching {d} {role} L{layer}", v, H2,
@@ -145,7 +152,7 @@ def expected_checks() -> List[tuple]:
                            ("question", 21, .100), ("cand_all", 23, .018)):
         add("mistral", f"patching noise (untested run) {role} L{layer}", v, H3,
             lambda a, f, r=role, L=layer: _patch(a, "noise", r, L))
-    for m, n in (("mistral", 1448), ("qwen", 1491)):
+    for m, n in (("mistral", 1448), ("qwen", 1491), ("llama", 1492)):
         add(m, "patching finite turns per cell (p_read, L10)", n, 0,
             lambda a, f: _patch(a, "denoise", "p_read", 10, "n"))
 
@@ -154,7 +161,9 @@ def expected_checks() -> List[tuple]:
                        ("equalise", 23, .0034), ("equalise", 21, .0064), ("equalise", 22, .0058),
                        ("swap", 7, .0378), ("displacement", 5, .0002), ("displacement", 23, .0007)],
            "qwen": [("equalise", 9, .0302), ("equalise", 22, .0028), ("equalise", 16, .0146),
-                    ("swap", 9, .0570), ("displacement", 9, .0009), ("displacement", 22, .0025)]}
+                    ("swap", 9, .0570), ("displacement", 9, .0009), ("displacement", 22, .0025)],
+           "llama": [("equalise", 5, .0433), ("equalise", 12, -.0006), ("equalise", 22, -.0150),
+                     ("displacement", 5, -.0004), ("displacement", 22, .0025)]}
     for m, items in rot.items():
         for arm, layer, v in items:
             add(m, f"rotation sweep {arm} L{layer}", v, H4,
@@ -191,7 +200,9 @@ def expected_checks() -> List[tuple]:
                              ("mistral", "swap", 5, .0439), ("qwen", "equalise", 9, .0622),
                              ("qwen", "equalise", 22, .0080), ("qwen", "displacement", 9, .0072),
                              ("qwen", "displacement", 22, .0053), ("mistral", "displacement", 5, .0040),
-                             ("mistral", "displacement", 23, .0014)):
+                             ("mistral", "displacement", 23, .0014),
+                             ("llama", "equalise", 5, .0667), ("llama", "equalise", 22, -.0127),
+                             ("llama", "displacement", 5, .0050), ("llama", "displacement", 22, .0028)):
         add(m, f"rotation cumulative {arm} from L{layer}", v, H4,
             lambda a, f, arm=arm, L=layer: _rot(a, "cum", arm, L))
     add("mistral", "cumulative displacement control valid (distance-matched rerun)", True, 0,
@@ -200,7 +211,8 @@ def expected_checks() -> List[tuple]:
         lambda a, f: a["rotation"]["cum"]["displacement_control_valid"])
     # overwrite reference (all candidate spans, ratio of sums, percent)
     for m, layer, v in (("mistral", 5, 1.40), ("mistral", 7, 4.89), ("mistral", 23, 2.14),
-                        ("qwen", 9, 7.60), ("qwen", 22, 24.42)):
+                        ("qwen", 9, 7.60), ("qwen", 22, 24.42),
+                        ("llama", 5, 4.75), ("llama", 12, 39.64), ("llama", 22, 5.83)):
         add(m, f"overwrite reference cand_all L{layer} (%)", v, 0.005,
             lambda a, f, L=layer: a["rotation"]["overwrite"]["cand_all"][a["rotation"]["overwrite"]["layers"].index(L)])
     # persistence (single-layer equalise at the start layer)
