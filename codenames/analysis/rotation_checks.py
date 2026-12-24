@@ -135,6 +135,13 @@ def _per_turn(cell: pd.DataFrame, arms: Sequence[str]) -> pd.DataFrame:
     out = pd.DataFrame({"D": base["ld_clean"] - base["ld_corrupt"]})
     for arm in arms:
         out[f"num_{arm}"] = base["ld_clean"] - piv[arm]
+    # The unrelated-word control is the mean of its three words: with a
+    # common D, the mean of their ratios of sums is the ratio of the mean
+    # numerator, so it is carried as one column.
+    unrel = [a for a in piv.columns if str(a).startswith("unrelated_")]
+    if unrel:
+        out["num_unrelated"] = (base["ld_clean"].to_numpy()[:, None]
+                                - piv[unrel].reindex(base.index).to_numpy()).mean(axis=1)
     eq = cell[cell["arm"] == "equalise"].set_index("row_id")
     out["gap"] = (eq["cos_target_before"] - eq["cos_donor_before"]
                   - (eq["cos_target_after"] - eq["cos_donor_after"]))
@@ -150,17 +157,24 @@ def cells(df: pd.DataFrame, layers, cluster: pd.Series, *, run: str,
         cell = d[d["layer"] == layer]
         if cell.empty:
             continue
-        arms = [a for a in ("equalise", control) if a in set(cell["arm"])]
+        present = set(cell["arm"])
+        arms = [a for a in ("equalise", "displacement") if a in present]
+        if control == "unrelated" and not any(a.startswith("unrelated_") for a in present):
+            continue
         pt = _per_turn(cell, arms)
         stats = {
             "equalise": lambda s: 100 * s["num_equalise"] / s["D"],
             "gap_removed": lambda s: s["gap"] / s["one"],
             "equalise_per_0.1cos": lambda s: 100 * s["num_equalise"] / s["D"] / (10 * s["gap"] / s["one"]),
         }
-        if control in arms:
-            stats[control] = lambda s: 100 * s[f"num_{control}"] / s["D"]
-            stats[f"equalise_minus_{control}"] = (
-                lambda s: 100 * (s["num_equalise"] - s[f"num_{control}"]) / s["D"])
+        for ctl in dict.fromkeys(["displacement", control]):
+            if f"num_{ctl}" not in pt:
+                continue
+            stats[ctl] = (lambda c: lambda s: 100 * s[f"num_{c}"] / s["D"])(ctl)
+            stats[f"equalise_minus_{ctl}"] = (
+                lambda c: lambda s: 100 * (s["num_equalise"] - s[f"num_{c}"]) / s["D"])(ctl)
+            stats[f"ratio_{ctl}_to_equalise"] = (
+                lambda c: lambda s: s[f"num_{c}"] / s["num_equalise"])(ctl)
         res = boot_stats(pt, stats, cluster=cluster, n_boot=n_boot)
         for q, (e, tl, th, pl, ph) in res.items():
             rows.append({"run": run, "layer": int(layer), "quantity": q, "n": len(pt),
@@ -199,12 +213,13 @@ def main(argv=None) -> int:
         if os.path.exists(cum):
             all_cells.append(cells(pd.read_parquet(cum), CUM_STARTS[m], cluster,
                                    run="cumulative", n_boot=a.n_boot).assign(model=m))
-        # A run with the unrelated-word control, when present.
-        unrel = os.path.join(base, f"{m}_causal_equalise_unrelated_{a.condition}.parquet")
-        if os.path.exists(unrel):
-            u = pd.read_parquet(unrel)
-            all_cells.append(cells(u, LAYERS[m], cluster, run="unrelated",
-                                   control="unrelated", n_boot=a.n_boot).assign(model=m))
+        # Runs with the unrelated-word control, when present.
+        for suffix, run, layers in (("unrelated", "unrelated", LAYERS[m]),
+                                    ("unrelated_cum", "unrelated_cum", CUM_STARTS[m])):
+            f = os.path.join(base, f"{m}_causal_equalise_{suffix}_{a.condition}.parquet")
+            if os.path.exists(f):
+                all_cells.append(cells(pd.read_parquet(f), layers, cluster, run=run,
+                                       control="unrelated", n_boot=a.n_boot).assign(model=m))
     os.makedirs(a.analysis_dir, exist_ok=True)
     size = pd.concat(sizes)
     cell = pd.concat(all_cells)
