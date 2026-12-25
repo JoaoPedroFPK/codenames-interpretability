@@ -197,12 +197,25 @@ def main(argv=None) -> int:
     ap.add_argument("--corpus", default="output/clue_generation.csv")
     ap.add_argument("--condition", default="no_social")
     ap.add_argument("--n-boot", type=int, default=N_BOOT)
+    ap.add_argument("--chose-target", action="store_true",
+                    help="Restrict every run to turns whose generated word is a target "
+                         "(generated_correct in <model>_generation_<cond>.csv); outputs "
+                         "get the suffix _chose_target.")
     a = ap.parse_args(argv)
     cluster = giver_profiles(pd.read_csv(a.corpus))
     sizes, all_cells = [], []
     for m in a.models.split(","):
         base = os.path.join(a.output_dir, f"{m}_outputs")
-        sweep = pd.read_parquet(os.path.join(base, f"{m}_causal_equalise_sweep_{a.condition}.parquet"))
+        keep = None
+        if a.chose_target:
+            gen = pd.read_csv(os.path.join(base, f"{m}_generation_{a.condition}.csv"))
+            keep = set(gen.loc[gen["generated_correct"].astype(bool), "row_id"])
+
+        def read(path, keep=keep):
+            df = pd.read_parquet(path)
+            return df if keep is None else df[df["row_id"].isin(keep)]
+
+        sweep = read(os.path.join(base, f"{m}_causal_equalise_sweep_{a.condition}.parquet"))
         spread = None
         if "cos_spread_p1_clean" not in sweep.columns:
             spread = metrics_spread(os.path.join(base, f"{m}_metrics_{a.condition}.parquet"),
@@ -215,20 +228,21 @@ def main(argv=None) -> int:
         if not os.path.exists(cum):
             cum = os.path.join(base, f"{m}_causal_equalise_cum_{a.condition}.parquet")
         if os.path.exists(cum):
-            all_cells.append(cells(pd.read_parquet(cum), CUM_STARTS[m], cluster,
+            all_cells.append(cells(read(cum), CUM_STARTS[m], cluster,
                                    run="cumulative", n_boot=a.n_boot).assign(model=m))
         # Runs with the unrelated-word control, when present.
         for suffix, run, layers in (("unrelated", "unrelated", LAYERS[m]),
                                     ("unrelated_cum", "unrelated_cum", CUM_STARTS[m])):
             f = os.path.join(base, f"{m}_causal_equalise_{suffix}_{a.condition}.parquet")
             if os.path.exists(f):
-                all_cells.append(cells(pd.read_parquet(f), layers, cluster, run=run,
+                all_cells.append(cells(read(f), layers, cluster, run=run,
                                        control="unrelated", n_boot=a.n_boot).assign(model=m))
     os.makedirs(a.analysis_dir, exist_ok=True)
     size = pd.concat(sizes)
     cell = pd.concat(all_cells)
-    size.to_csv(os.path.join(a.analysis_dir, f"rotation_size_{a.condition}.csv"), index=False)
-    cell.to_csv(os.path.join(a.analysis_dir, f"rotation_cells_{a.condition}.csv"), index=False)
+    tag = f"{a.condition}_chose_target" if a.chose_target else a.condition
+    size.to_csv(os.path.join(a.analysis_dir, f"rotation_size_{tag}.csv"), index=False)
+    cell.to_csv(os.path.join(a.analysis_dir, f"rotation_cells_{tag}.csv"), index=False)
     pd.set_option("display.width", 200)
     print(size[size.apply(lambda r: r["layer"] in LAYERS[r["model"]], axis=1)].round(4).to_string(index=False))
     print(cell.round(3).to_string(index=False))

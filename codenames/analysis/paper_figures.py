@@ -724,8 +724,20 @@ def rotation_curve(sweep: pd.DataFrame, arm: str, *, n_boot: int = 2000,
                          "hi": np.percentile(boot, 97.5, axis=0)})
 
 
+def unrelated_curve(run: pd.DataFrame, *, n_boot: int = 2000,
+                    seed: int = 2026) -> pd.DataFrame:
+    """The unrelated-word control as one arm: per turn and layer, the mean of
+    its three words' intervened logit differences, then ``rotation_curve``."""
+    u = run[run["arm"].astype(str).str.startswith("unrelated_")]
+    mean = (u.groupby(["row_id", "layer"], as_index=False)
+            .agg(ld_clean=("ld_clean", "first"), ld_corrupt=("ld_corrupt", "first"),
+                 ld_intervened=("ld_intervened", "mean")))
+    return rotation_curve(mean.assign(arm="unrelated"), "unrelated", n_boot=n_boot, seed=seed)
+
+
 def fig_rotation(conc_by_layer: pd.DataFrame, lens_curves: pd.DataFrame,
                  sweeps: Dict[str, pd.DataFrame], *, out_path: os.PathLike,
+                 unrelated: Optional[Dict[str, pd.DataFrame]] = None,
                  models: Sequence[str] = ("mistral", "qwen", "llama"),
                  pooling: str = "mean", condition: str = "no_social",
                  null_model: str = DECODER_NULL, n_boot: int = 2000) -> Path:
@@ -771,6 +783,13 @@ def fig_rotation(conc_by_layer: pd.DataFrame, lens_curves: pd.DataFrame,
                      markersize=1.8, label="equalise the cosines" if j == 0 else None, zorder=3)
             bot.plot(ctl["layer"], ctl["effect"], color="#7a7a7a", lw=0.9, ls="--",
                      label="matched control" if j == 0 else None, zorder=2)
+        ur = (unrelated or {}).get(m)
+        if ur is not None:
+            uc = unrelated_curve(ur, n_boot=n_boot)
+            bot.errorbar(uc["layer"], uc["effect"],
+                         yerr=[uc["effect"] - uc["lo"], uc["hi"] - uc["effect"]],
+                         fmt="D", ms=2.6, mfc="white", mec="#222222", mew=0.7,
+                         ecolor="#222222", elinewidth=0.6, capsize=0, zorder=4)
         for ax in (top, bot):
             for x in peaks:
                 ax.axvline(x, color="#9a9a9a", lw=0.6, ls=":", zorder=1)
@@ -793,6 +812,9 @@ def fig_rotation(conc_by_layer: pd.DataFrame, lens_curves: pd.DataFrame,
                Line2D([], [], color="#333333", lw=1.1,
                       label="equalise the cosines (bottom, model colour; 95% band)"),
                Line2D([], [], color="#7a7a7a", lw=0.9, ls="--", label="matched control")]
+    if unrelated:
+        handles.append(Line2D([], [], ls="none", marker="D", ms=2.6, mfc="white", mec="#222222",
+                              mew=0.7, label="unrelated-word control"))
     _top_legend(fig, handles, ncol=3)
     fig.tight_layout(rect=(0, 0, 1, 0.9), h_pad=0.4)
     out = Path(out_path)
@@ -919,10 +941,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise SystemExit(f"--fig rotation: {pq} is missing")
             sweeps[m] = pd.read_parquet(pq, columns=["row_id", "layer", "arm", "ld_clean",
                                                      "ld_corrupt", "ld_intervened"])
+        unrelated = {}
+        for m in models:
+            pq = os.path.join("output", f"{m}_outputs",
+                              f"{m}_causal_equalise_unrelated_{a.condition}.parquet")
+            if os.path.exists(pq):
+                unrelated[m] = pd.read_parquet(pq, columns=["row_id", "layer", "arm", "ld_clean",
+                                                            "ld_corrupt", "ld_intervened"])
         out = fig_rotation(
             _read(os.path.join(a.analysis_dir, "analysis_concordance_by_layer.csv")),
             _read(os.path.join(a.lens_dir, f"lens_curves_answer_{a.condition}.csv")),
-            sweeps, out_path=a.out, models=models, pooling=a.pooling, condition=a.condition)
+            sweeps, out_path=a.out, models=models, pooling=a.pooling, condition=a.condition,
+            unrelated=unrelated)
         print(f"wrote {out}")
     return 0
 
