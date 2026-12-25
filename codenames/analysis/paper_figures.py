@@ -701,59 +701,104 @@ def fig_triangulation(conc_by_layer: pd.DataFrame, lens_curves: pd.DataFrame,
 # Figure 1: the closest word against the target and against the model's answer
 # ---------------------------------------------------------------------------
 
-EXAMPLE_TURN = {"model": "mistral", "row_id": 5256, "hint": "james", "target": "bond"}
+EXAMPLE_TURN = {"model": "mistral", "row_id": 1105, "hint": "researcher", "target": "scientist",
+                "layers": (0, 5, 12, 23, 32)}
 
 
-def example_ranks(metrics_path: str, row_id: int, target: str) -> pd.DataFrame:
-    """Per layer: the target's rank by cosine to the hint and the closest word."""
-    d = pd.read_parquet(metrics_path, columns=["row_id", "layer", "word", "word_type",
-                                               "permutation_id", "cosine_to_hint_mean"],
-                        filters=[("row_id", "==", row_id), ("permutation_id", "==", 0)])
-    d = d[d["word_type"] != "hint"].assign(w=lambda x: x["word"].str.lower())
-    out = []
-    for layer, x in d.groupby("layer"):
-        x = x.sort_values("cosine_to_hint_mean", ascending=False)
-        out.append({"layer": int(layer), "closest": x["w"].iloc[0],
-                    "rank": int(list(x["w"]).index(target)) + 1, "pool": len(x)})
-    return pd.DataFrame(out)
+def example_projection(output_root: str, model: str, row_id: int, layers: Sequence[int], *,
+                       condition: str = "no_social", seed: int = 2026) -> list:
+    """One turn's hint and candidate vectors at a few layers, projected jointly
+    (UMAP on per-layer-centred unit vectors, as in the thesis exemplars), with
+    each candidate's rank by cosine to the hint at that layer."""
+    from ..viz import loader
+    from .figures import _joint_layer_embedding
+    rec = loader.resolve_model(output_root, model)
+    cond = loader.load_condition(rec["dir"], rec["prefix"], condition, "mean")
+    idx = cond["index"]
+    panels = []
+    for layer in layers:
+        sel = idx[(idx["row_id"] == row_id) & (idx["layer"] == layer)]
+        types = sel["word_type"].astype(str).to_numpy()
+        words = sel["word"].astype(str).str.lower().to_numpy()
+        vecs = cond["vectors"][sel.index.to_numpy()].astype(np.float64)
+        u = vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
+        h = int(np.flatnonzero(types == "hint")[0])
+        cos = u @ u[h]
+        cand = np.flatnonzero(types != "hint")
+        order = cand[np.argsort(-cos[cand])]
+        rank = {int(k): r + 1 for r, k in enumerate(order)}
+        panels.append({"layer": int(layer), "types": types, "words": words, "vecs": vecs,
+                       "hint": h, "rank": rank, "closest": int(order[0])})
+    joint = _joint_layer_embedding([p["vecs"] for p in panels], seed=seed)
+    starts = np.cumsum([0] + [len(p["vecs"]) for p in panels])
+    for k, p in enumerate(panels):
+        p["emb"] = joint[starts[k]:starts[k + 1]]
+    return panels
 
 
-def fig_agreement(agree: pd.DataFrame, example: pd.DataFrame, *, out_path: os.PathLike,
+def fig_agreement(agree: pd.DataFrame, panels: list, *, out_path: os.PathLike,
+                  target: str, hint: str,
                   models: Sequence[str] = ("mistral", "qwen", "llama")) -> Path:
-    """Left: one turn (hint james, target bond) in Mistral, the target's rank by
-    cosine to the hint over depth with the closest word named at a few layers.
-    Right, per model: on parseable turns, how often the closest word is a target
-    and how often it is the model's own answer (95% profile bands), the
-    agreement expected if the two were independent given how often each is a
-    target, and the uniform level."""
-    plt = _paper_fig((PAPER_W, 2.0))
-    fig = plt.figure(figsize=(PAPER_W, 2.0))
-    gs = fig.add_gridspec(1, 1 + len(models), width_ratios=[1.25] + [1] * len(models), wspace=0.32)
-    ax0 = fig.add_subplot(gs[0, 0])
-    ex = example.sort_values("layer")
-    ax0.plot(ex["layer"], ex["rank"], color="#555555", lw=1.0, marker="o", markersize=1.6)
-    ax0.invert_yaxis()
-    ax0.set_ylim(int(ex["pool"].max()) + 0.5, 0.3)
-    ax0.set_yticks([1, 5, 10, 15])
-    ax0.set_xlabel("Layer")
-    ax0.set_ylabel("rank of $bond$\nby cosine to $james$")
-    for _, r in ex[ex["rank"] > 1].iterrows():
-        if r["layer"] in (0, 12):
-            ax0.annotate(f"closest: {r['closest']}", (r["layer"], r["rank"]),
-                         xytext=(4, 0) if r["layer"] == 0 else (-2, -10), textcoords="offset points",
-                         ha="left", va="center", fontsize=5.2, color="#222222")
-    _letter(ax0, "a")
+    """Top (a): one Mistral turn, the hint, the target (which is also the
+    model's answer) and the closest word at five layers, in one joint UMAP
+    frame. Bottom (b-d), per model: on parseable turns, how often the closest
+    word is a target and how often it is the model's own answer (95% profile
+    bands), the agreement expected if the two were independent given how often
+    each is a target, and the uniform level."""
+    H = 3.1
+    plt = _paper_fig((PAPER_W, H))
+    fig = plt.figure(figsize=(PAPER_W, H))
+    outer = fig.add_gridspec(2, 1, height_ratios=[1.0, 1.3], hspace=0.75)
+    top = outer[0].subgridspec(1, len(panels), wspace=0.06)
+    allxy = np.vstack([p["emb"] for p in panels])
+    pad = 0.1 * (allxy.max(axis=0) - allxy.min(axis=0))
+    xlim = (allxy[:, 0].min() - 2.2 * pad[0], allxy[:, 0].max() + 3.2 * pad[0])
+    ylim = (allxy[:, 1].min() - pad[1], allxy[:, 1].max() + pad[1])
+    tcol, ccol = "#1f6f8b", "#b5651d"
+    for k, p in enumerate(panels):
+        ax = fig.add_subplot(top[0, k])
+        e, w = p["emb"], p["words"]
+        t = int(np.flatnonzero(w == target)[0])
+        h, c = p["hint"], p["closest"]
+        others = [i for i in range(len(w)) if i not in (h, t, c)]
+        ax.scatter(e[others, 0], e[others, 1], s=5, color="#bdbdbd", lw=0, zorder=2)
+        ax.scatter(*e[h], s=22, marker="D", color="#222222", zorder=4)
+        ax.scatter(*e[t], s=18, color=tcol, zorder=4)
+        ax.annotate("", xy=tuple(e[t]), xytext=tuple(e[h]),
+                    arrowprops=dict(arrowstyle="-", lw=0.6, color=tcol, alpha=0.7), zorder=3)
+        ax.annotate(hint, e[h], xytext=(0, 4), textcoords="offset points", fontsize=5.2,
+                    va="bottom", ha="center", color="#222222", zorder=5)
+        ax.annotate(target, e[t], xytext=(-4, 0), textcoords="offset points", fontsize=5.2,
+                    va="center", ha="right", color=tcol, fontweight="bold", zorder=5)
+        if c != t:
+            ax.scatter(*e[c], s=18, color=ccol, zorder=4)
+            ax.annotate(w[c], e[c], xytext=(2, -6), textcoords="offset points", fontsize=5.2,
+                        va="top", ha="left", color=ccol, zorder=5)
+        ax.set_xlim(*xlim)
+        ax.set_ylim(*ylim)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for sp in ax.spines.values():
+            sp.set_visible(True)
+            sp.set_color("#cccccc")
+            sp.set_linewidth(0.6)
+        r = p["rank"][t]
+        ax.set_title(f"layer {p['layer']}: " + ("closest" if r == 1 else f"rank {r}"),
+                     fontsize=6, pad=2)
+        if k == 0:
+            _letter(ax, "a")
+    bot = outer[1].subgridspec(1, len(models), wspace=0.12)
     share = None
     for j, m in enumerate(models):
-        ax = fig.add_subplot(gs[0, 1 + j], sharey=share)
+        ax = fig.add_subplot(bot[0, j], sharey=share)
         share = share or ax
         s = model_style(m)
         a = agree[agree["model"] == m]
         def q(name):
             return a[a["quantity"] == name].sort_values("layer")
-        t, g, ind, u = q("target_top1"), q("agree"), q("agree_independent"), q("uniform")
-        ax.fill_between(t["layer"], t["profile_lo"], t["profile_hi"], color="#9a9a9a", alpha=0.25, lw=0)
-        ax.plot(t["layer"], t["estimate"], color="#7a7a7a", lw=1.0)
+        t_, g, ind, u = q("target_top1"), q("agree"), q("agree_independent"), q("uniform")
+        ax.fill_between(t_["layer"], t_["profile_lo"], t_["profile_hi"], color="#9a9a9a", alpha=0.25, lw=0)
+        ax.plot(t_["layer"], t_["estimate"], color="#7a7a7a", lw=1.0)
         ax.fill_between(g["layer"], g["profile_lo"], g["profile_hi"], color=s["color"], alpha=0.25, lw=0)
         ax.plot(g["layer"], g["estimate"], color=s["color"], lw=1.1)
         ax.plot(ind["layer"], ind["estimate"], color=s["color"], lw=0.8, ls="--")
@@ -762,7 +807,7 @@ def fig_agreement(agree: pd.DataFrame, example: pd.DataFrame, *, out_path: os.Pa
         ax.set_xlabel("Layer")
         ax.set_title(s["label"], fontsize=7, pad=2)
         if j == 0:
-            ax.set_ylabel("fraction of parseable turns")
+            ax.set_ylabel("fraction of\nparseable turns")
         else:
             plt.setp(ax.get_yticklabels(), visible=False)
         _letter(ax, "bcd"[j])
@@ -771,8 +816,8 @@ def fig_agreement(agree: pd.DataFrame, example: pd.DataFrame, *, out_path: os.Pa
                Line2D([], [], color="#333333", lw=1.1, label="closest word is the model's answer"),
                Line2D([], [], color="#333333", lw=0.8, ls="--", label="expected if independent"),
                Line2D([], [], color="#222222", lw=0.6, ls=":", label="uniform pick")]
-    _top_legend(fig, handles, ncol=2)
-    fig.subplots_adjust(top=0.74)
+    fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, 0.505), ncol=4,
+               frameon=False, fontsize=6, handlelength=2.0, columnspacing=1.2)
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, bbox_inches="tight")
@@ -1016,11 +1061,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"wrote {out}")
     elif a.fig == "agreement":
         e = EXAMPLE_TURN
-        ex = example_ranks(os.path.join("output", f"{e['model']}_outputs",
-                                        f"{e['model']}_metrics_{a.condition}.parquet"),
-                           e["row_id"], e["target"])
+        panels = example_projection("output", e["model"], e["row_id"], e["layers"],
+                                    condition=a.condition)
         out = fig_agreement(_read(os.path.join(a.analysis_dir, f"answer_agreement_{a.condition}.csv")),
-                            ex, out_path=a.out, models=tuple(a.models.split(",")))
+                            panels, out_path=a.out, target=e["target"], hint=e["hint"],
+                            models=tuple(a.models.split(",")))
         print(f"wrote {out}")
     elif a.fig == "rotation":
         models = tuple(a.models.split(","))
