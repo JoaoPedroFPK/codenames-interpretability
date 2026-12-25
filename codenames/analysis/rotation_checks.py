@@ -173,6 +173,10 @@ def cells(df: pd.DataFrame, layers, cluster: pd.Series, *, run: str,
             stats[ctl] = (lambda c: lambda s: 100 * s[f"num_{c}"] / s["D"])(ctl)
             stats[f"equalise_minus_{ctl}"] = (
                 lambda c: lambda s: 100 * (s["num_equalise"] - s[f"num_{c}"]) / s["D"])(ctl)
+            # Rule 3 of the decision file, applied to the hint-specific part.
+            stats[f"equalise_minus_{ctl}_per_0.1cos"] = (
+                lambda c: lambda s: 100 * (s["num_equalise"] - s[f"num_{c}"]) / s["D"]
+                / (10 * s["gap"] / s["one"]))(ctl)
             stats[f"ratio_{ctl}_to_equalise"] = (
                 lambda c: lambda s: s[f"num_{c}"] / s["num_equalise"])(ctl)
         res = boot_stats(pt, stats, cluster=cluster, n_boot=n_boot)
