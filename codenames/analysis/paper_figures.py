@@ -698,6 +698,89 @@ def fig_triangulation(conc_by_layer: pd.DataFrame, lens_curves: pd.DataFrame,
 
 
 # ---------------------------------------------------------------------------
+# Figure 1: the closest word against the target and against the model's answer
+# ---------------------------------------------------------------------------
+
+EXAMPLE_TURN = {"model": "mistral", "row_id": 5256, "hint": "james", "target": "bond"}
+
+
+def example_ranks(metrics_path: str, row_id: int, target: str) -> pd.DataFrame:
+    """Per layer: the target's rank by cosine to the hint and the closest word."""
+    d = pd.read_parquet(metrics_path, columns=["row_id", "layer", "word", "word_type",
+                                               "permutation_id", "cosine_to_hint_mean"],
+                        filters=[("row_id", "==", row_id), ("permutation_id", "==", 0)])
+    d = d[d["word_type"] != "hint"].assign(w=lambda x: x["word"].str.lower())
+    out = []
+    for layer, x in d.groupby("layer"):
+        x = x.sort_values("cosine_to_hint_mean", ascending=False)
+        out.append({"layer": int(layer), "closest": x["w"].iloc[0],
+                    "rank": int(list(x["w"]).index(target)) + 1, "pool": len(x)})
+    return pd.DataFrame(out)
+
+
+def fig_agreement(agree: pd.DataFrame, example: pd.DataFrame, *, out_path: os.PathLike,
+                  models: Sequence[str] = ("mistral", "qwen", "llama")) -> Path:
+    """Left: one turn (hint james, target bond) in Mistral, the target's rank by
+    cosine to the hint over depth with the closest word named at a few layers.
+    Right, per model: on parseable turns, how often the closest word is a target
+    and how often it is the model's own answer (95% profile bands), the
+    agreement expected if the two were independent given how often each is a
+    target, and the uniform level."""
+    plt = _paper_fig((PAPER_W, 2.0))
+    fig = plt.figure(figsize=(PAPER_W, 2.0))
+    gs = fig.add_gridspec(1, 1 + len(models), width_ratios=[1.25] + [1] * len(models), wspace=0.32)
+    ax0 = fig.add_subplot(gs[0, 0])
+    ex = example.sort_values("layer")
+    ax0.plot(ex["layer"], ex["rank"], color="#555555", lw=1.0, marker="o", markersize=1.6)
+    ax0.invert_yaxis()
+    ax0.set_ylim(int(ex["pool"].max()) + 0.5, 0.3)
+    ax0.set_yticks([1, 5, 10, 15])
+    ax0.set_xlabel("Layer")
+    ax0.set_ylabel("rank of $bond$\nby cosine to $james$")
+    for _, r in ex[ex["rank"] > 1].iterrows():
+        if r["layer"] in (0, 12):
+            ax0.annotate(f"closest: {r['closest']}", (r["layer"], r["rank"]),
+                         xytext=(4, 0) if r["layer"] == 0 else (-2, -10), textcoords="offset points",
+                         ha="left", va="center", fontsize=5.2, color="#222222")
+    _letter(ax0, "a")
+    share = None
+    for j, m in enumerate(models):
+        ax = fig.add_subplot(gs[0, 1 + j], sharey=share)
+        share = share or ax
+        s = model_style(m)
+        a = agree[agree["model"] == m]
+        def q(name):
+            return a[a["quantity"] == name].sort_values("layer")
+        t, g, ind, u = q("target_top1"), q("agree"), q("agree_independent"), q("uniform")
+        ax.fill_between(t["layer"], t["profile_lo"], t["profile_hi"], color="#9a9a9a", alpha=0.25, lw=0)
+        ax.plot(t["layer"], t["estimate"], color="#7a7a7a", lw=1.0)
+        ax.fill_between(g["layer"], g["profile_lo"], g["profile_hi"], color=s["color"], alpha=0.25, lw=0)
+        ax.plot(g["layer"], g["estimate"], color=s["color"], lw=1.1)
+        ax.plot(ind["layer"], ind["estimate"], color=s["color"], lw=0.8, ls="--")
+        ax.plot(u["layer"], u["estimate"], color="#222222", lw=0.6, ls=":")
+        ax.set_ylim(0, 0.65)
+        ax.set_xlabel("Layer")
+        ax.set_title(s["label"], fontsize=7, pad=2)
+        if j == 0:
+            ax.set_ylabel("fraction of parseable turns")
+        else:
+            plt.setp(ax.get_yticklabels(), visible=False)
+        _letter(ax, "bcd"[j])
+    from matplotlib.lines import Line2D
+    handles = [Line2D([], [], color="#7a7a7a", lw=1.0, label="closest word is a target"),
+               Line2D([], [], color="#333333", lw=1.1, label="closest word is the model's answer"),
+               Line2D([], [], color="#333333", lw=0.8, ls="--", label="expected if independent"),
+               Line2D([], [], color="#222222", lw=0.6, ls=":", label="uniform pick")]
+    _top_legend(fig, handles, ncol=2)
+    fig.subplots_adjust(top=0.74)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Rotation: similarity over depth above the effect of equalising it
 # ---------------------------------------------------------------------------
 
@@ -834,7 +917,7 @@ def _read(path: str) -> Optional[pd.DataFrame]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--fig", required=True, choices=("geometry", "lens", "causal", "triangulation", "rotation"))
+    ap.add_argument("--fig", required=True, choices=("geometry", "lens", "causal", "triangulation", "rotation", "agreement"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--analysis-dir", default="output/analysis")
     ap.add_argument("--lens-dir", default="output/lens_analysis")
@@ -930,6 +1013,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             effects, out_path=a.out, models=tuple(a.models.split(",")),
             pooling=a.pooling, condition=a.condition,
             shuffle=_read(os.path.join(a.lens_dir, f"lens_shuffle_control_answer_{a.condition}.csv")))
+        print(f"wrote {out}")
+    elif a.fig == "agreement":
+        e = EXAMPLE_TURN
+        ex = example_ranks(os.path.join("output", f"{e['model']}_outputs",
+                                        f"{e['model']}_metrics_{a.condition}.parquet"),
+                           e["row_id"], e["target"])
+        out = fig_agreement(_read(os.path.join(a.analysis_dir, f"answer_agreement_{a.condition}.csv")),
+                            ex, out_path=a.out, models=tuple(a.models.split(",")))
         print(f"wrote {out}")
     elif a.fig == "rotation":
         models = tuple(a.models.split(","))

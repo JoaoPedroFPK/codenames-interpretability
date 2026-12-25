@@ -21,6 +21,12 @@ Quantities per model and layer (ratio of sums over turns; 95% intervals from
 - ``wrong_random_init``: on those turns, the closest word of a randomly
   initialised Qwen2.5-7B (weight seed 2027) is the model's answer; the
   random model's layer is matched by proportional depth.
+- ``agree_independent``: the agreement expected if the model's answer and the
+  closest word were independent given how often each is a target: each picks a
+  target with its own overall rate (model accuracy; ``target_top1`` at that
+  layer) and, within the targets or the non-targets of the board, a word
+  uniformly, so E = a*c*mean(1/T) + (1-a)*(1-c)*mean(1/N) over turns.
+- ``uniform``: 1 / pool size, over parseable turns.
 - ``both_wrong_agree`` / ``both_wrong_chance``: turns whose answer is not a
   target *and* whose closest word is not a target; chance is 1 / number of
   non-target words on that board.
@@ -66,6 +72,7 @@ def board_info(cands: pd.DataFrame) -> pd.DataFrame:
     info = pd.DataFrame({
         "pool": g["w"].nunique(),
         "n_nontarget": g.apply(lambda x: int((x["word_type"] != "target").sum())),
+        "n_target": g.apply(lambda x: int((x["word_type"] == "target").sum())),
         "targets": g.apply(lambda x: set(x.loc[x["word_type"] == "target", "w"])),
         "positions": g.apply(lambda x: dict(zip(x["w"], x["list_position"]))),
     })
@@ -85,6 +92,7 @@ def per_layer(model: str, output_dir: str, cond: str, cluster: pd.Series,
     top["answer"] = top["row_id"].map(answer)
     top["pool"] = top["row_id"].map(info["pool"])
     top["n_nontarget"] = top["row_id"].map(info["n_nontarget"])
+    top["n_target"] = top["row_id"].map(info["n_target"])
     tg = top["row_id"].map(info["targets"])
     top["ans_target"] = [a in t for a, t in zip(top["answer"], tg)]
     top["top_target"] = top["word_type"].eq("target")
@@ -115,6 +123,10 @@ def per_layer(model: str, output_dir: str, cond: str, cluster: pd.Series,
         bw = w * (~t["top_target"]).astype(float)
         pt = pd.DataFrame({
             "one": 1.0,
+            "ans_t": t["ans_target"].astype(float),
+            "inv_t": 1.0 / t["n_target"],
+            "inv_n": 1.0 / t["n_nontarget"],
+            "inv_pool": 1.0 / t["pool"],
             "top_target": t["top_target"].astype(float),
             "agree": t["agree"].astype(float),
             "w": w,
@@ -128,6 +140,10 @@ def per_layer(model: str, output_dir: str, cond: str, cluster: pd.Series,
         })
         stats = {
             "target_top1": (lambda s: s["top_target"] / s["one"], "parseable"),
+            "agree_independent": (lambda s: (s["ans_t"] / s["one"]) * (s["top_target"] / s["one"]) * s["inv_t"] / s["one"]
+                                  + (1 - s["ans_t"] / s["one"]) * (1 - s["top_target"] / s["one"]) * s["inv_n"] / s["one"],
+                                  "parseable"),
+            "uniform": (lambda s: s["inv_pool"] / s["one"], "parseable"),
             "agree": (lambda s: s["agree"] / s["one"], "parseable"),
             "wrong_agree": (lambda s: s["w_agree"] / s["w"], "answer not a target"),
             "wrong_uniform": (lambda s: s["w_uniform"] / s["w"], "answer not a target"),
