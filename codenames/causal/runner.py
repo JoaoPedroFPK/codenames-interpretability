@@ -102,7 +102,8 @@ def steer_output_path(args) -> str:
 def _refuse_to_overwrite(path: str, args) -> None:
     """Fail before the model loads if the output already exists.
 
-    ``causal-steer`` has no checkpoint to resume from, so an existing file is
+    The output is written once, at the end (an interrupted equalise run leaves
+    only shards, which ``--resume`` continues from), so an existing file is
     either a finished run (keep it) or a collision (the bug this guards). Only
     an explicit ``--overwrite`` replaces it.
     """
@@ -419,12 +420,18 @@ def cmd_steer(args) -> int:
                 if getattr(args, "cumulative", False) else "single layer")
         print(f"  equalise ({mode}) at layers {layers} of 0..{n_states - 1}, "
               f"alphas {list(alphas or (1.0,))} -> {out_path}")
-        from .stages import EQUALISE_ARMS, UNRELATED_ARMS
+        from .stages import EQUALISE_ARMS, UNRELATED_ARMS, _EqualiseCheckpoint
         arms = EQUALISE_ARMS
         if getattr(args, "arms", None):
             arms = tuple(a for x in args.arms.split(",") if x.strip()
                          for a in (UNRELATED_ARMS if x.strip() == "unrelated" else (x.strip(),)))
+        split = [] if getattr(args, "subspace_split", False) else None
+        # Keyed by the output name, so runs with different suffixes never
+        # resume from, or delete, each other's shards.
+        ckpt_dir = os.path.join(paths["base"], "checkpoints")
+        ckpt_prefix = os.path.splitext(os.path.basename(out_path))[0]
         out = run_equalise_stage(
+            split_rows=split,
             model=model, tokenizer=tokenizer, df_sample=df,
             chat_template_strategy=strategy,
             mode=args.condition, seed=args.seed, layers=layers,
@@ -433,8 +440,17 @@ def cmd_steer(args) -> int:
             cumulative=bool(getattr(args, "cumulative", False)),
             arms=arms, max_turns=getattr(args, "max_turns", None),
             generate_tokens=int(getattr(args, "generate_tokens", 0) or 0),
+            checkpoint_dir=ckpt_dir, prefix=ckpt_prefix,
+            resume=bool(getattr(args, "resume", False)),
         )
         out.to_parquet(out_path, index=False)
+        if split is not None:
+            split_path = out_path.replace(".parquet", "_split.parquet")
+            pd.DataFrame(split).to_parquet(split_path, index=False)
+            print(f"  {len(split)} (turn, layer) rows of the subspace split -> {split_path}")
+        # The outputs are on disk: the shards have done their job.
+        _EqualiseCheckpoint(ckpt_dir, ckpt_prefix, args.condition, n_pairs=0,
+                            split=None, signature={}).clear()
         col = "correct" if getattr(args, "generate_tokens", 0) else "ld_intervened"
         summary = (out[out["arm"].isin(["equalise", "clean"])]
                    .groupby("layer")[col].mean().round(3))

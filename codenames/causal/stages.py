@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from ..data import GIVER_COLS, extract_giver_features
-from ..lens.readout import build_token_table
+from ..lens.readout import build_token_table, score_candidates
 from ..prompts import build_prompt
 from .attribution import attribution_scan, top_sites
 from .basis import ROLES, collapse_grid, role_of_each_token, role_positions, span_positions
@@ -26,6 +26,7 @@ from .geometry import (
     displacement_matched_rotation,
     equalise_cosines,
     swap_cosines,
+    promote_cosine,
 )
 from .metrics import logit_difference
 from .pairs import build_pair_table, substitute_hint
@@ -52,11 +53,37 @@ EQUALISE_ARMS = ("equalise", "hold_target", "swap", "displacement")
 # control does not hang on one choice; its effect is read as their mean.
 N_UNRELATED = 3
 UNRELATED_ARMS = tuple(f"unrelated_{k}" for k in range(N_UNRELATED))
-ALL_EQUALISE_ARMS = EQUALISE_ARMS + UNRELATED_ARMS
+
+# Added 2026-12-26 after review, with their reading rules written first
+# (paper repo, prereg/2026-12-26_answer_readout_and_promotion.md).
+# ``promote`` makes the counterfactual word the closest candidate and leaves
+# the others alone (does creating a cosine advantage pull the answer toward a
+# word?); ``promote_control`` moves that word as far toward the first unrelated
+# word, its hint cosine unchanged. ``overwrite`` replaces every candidate token
+# by its state in the corrupted run: the scale the geometric arms are set
+# beside, now in the same run and with the same readout.
+PROMOTE_ARMS = ("promote", "promote_control")
+ALL_EQUALISE_ARMS = EQUALISE_ARMS + UNRELATED_ARMS + PROMOTE_ARMS + ("overwrite",)
 
 
 def _is_unrelated(arm: str) -> bool:
     return arm.startswith("unrelated_")
+
+
+def _primary_of(arm: str) -> Optional[str]:
+    """The arm whose per-candidate distances a matched control reproduces."""
+    if arm == "displacement" or _is_unrelated(arm):
+        return "equalise"
+    if arm == "promote_control":
+        return "promote"
+    return None
+
+
+def _unrelated_index(arm: str) -> Optional[int]:
+    """Which unrelated word gives the arm its direction, if it uses one."""
+    if _is_unrelated(arm):
+        return int(arm.rsplit("_", 1)[1])
+    return 0 if arm == "promote_control" else None
 
 
 def unrelated_hints(df_sample: pd.DataFrame, row_id: int, *, exclude: Sequence[str],
@@ -201,6 +228,16 @@ class _Context:
         with self.torch.no_grad():
             out = self.model(**inputs)
         return out.logits[0, p_star].detach().float().cpu().numpy()
+
+    def recorded_answer(self, row_id: int) -> str:
+        """The word the model named in the main generation run, or ''."""
+        if self.generations is None or row_id not in self.generations.index:
+            return ""
+        row = self.generations.loc[row_id]
+        if isinstance(row, pd.DataFrame):
+            row = row.iloc[0]
+        word = row.get("generated_word")
+        return word if isinstance(word, str) else ""
 
 
 def run_scan_stage(
@@ -534,7 +571,10 @@ def run_equalise_stage(
     device: Optional[str] = None, generation_csv: Optional[str] = None,
     cumulative: bool = False, batch_arms: bool = True,
     arms: Sequence[str] = EQUALISE_ARMS, max_turns: Optional[int] = None,
-    generate_tokens: int = 0,
+    generate_tokens: int = 0, split_rows: Optional[List[Dict[str, object]]] = None,
+    checkpoint_dir: Optional[str] = None, prefix: str = "causal",
+    resume: bool = False, flush_every: int = 25,
+    stop_after_pairs: Optional[int] = None,
 ) -> pd.DataFrame:
     """Rotate the candidate states until the hint points at none of them (§5C).
 
@@ -592,6 +632,17 @@ def run_equalise_stage(
     ``max_turns`` keeps the first N pairs of the draw (a subset of the same
     turns, for the BOS check).
 
+    ``promote``/``promote_control`` and ``overwrite`` are described at
+    ``PROMOTE_ARMS``. Every teacher-forced row carries the score of EVERY
+    candidate at ``p_read`` (``cand_words``, ``cand_logits``, with the clean
+    and corrupted runs' in ``cand_logits_clean``/``_corrupt``), the turn's
+    ``targets`` and the ``recorded_answer``, so an intervention can be read on
+    the model's own top candidate and not only on the labelled target.
+
+    ``split_rows``, when a list, receives one row per (turn, layer) from
+    ``subspace.split_rows``: the closest word in the full state, inside the
+    span of the candidates' unembedding directions, and outside it.
+
     ``generate_tokens > 0`` is the generation-accuracy readout: instead of one
     teacher-forced forward, each arm's row is greedily decoded from the prompt
     (no recorded suffix) for that many tokens with the arm's hooks active on the
@@ -600,6 +651,13 @@ def run_equalise_stage(
     ``clean`` row per turn (layer -1) gives the baseline answer. These rows
     carry ``generated_text``, ``generated_word``, ``correct`` (a target),
     ``same_as_clean``; ``ld_intervened`` and the persistence columns are NaN.
+
+    ``checkpoint_dir`` makes the run resumable the way ``run_patch_stage`` is:
+    every ``flush_every`` turns the new rows (and split rows) are committed
+    under ``prefix``, and ``resume=True`` continues after the last committed
+    turn. Each turn's rows depend only on that turn, so a resumed run equals
+    an uninterrupted one. A resume whose settings differ from the interrupted
+    run's is refused. ``stop_after_pairs`` exercises the interrupt in tests.
     """
     import torch
 
@@ -607,11 +665,12 @@ def run_equalise_stage(
     unknown = [a for a in arms if a not in ALL_EQUALISE_ARMS]
     if unknown:
         raise ValueError(f"unknown equalise arms {unknown}")
-    if cumulative and "equalise" not in arms and any(
-            a == "displacement" or _is_unrelated(a) for a in arms):
-        raise ValueError("the cumulative matched controls replay equalise: include it")
-    # equalise first, so in the cumulative mode it records before the replays.
-    arms = tuple(sorted(arms, key=lambda a: (a != "equalise", ALL_EQUALISE_ARMS.index(a))))
+    missing = sorted({_primary_of(a) for a in arms if _primary_of(a)} - set(arms))
+    if cumulative and missing:
+        raise ValueError(f"the cumulative matched controls replay {missing}: include them")
+    # Primary arms first, so in the cumulative mode they record before the replays.
+    arms = tuple(sorted(arms, key=lambda a: (_primary_of(a) is not None,
+                                             ALL_EQUALISE_ARMS.index(a))))
 
     from .patch import _decoder_layers, module_for_layer
 
@@ -622,7 +681,20 @@ def run_equalise_stage(
 
     rows: List[Dict[str, object]] = []
     pairs = ctx.pairs if max_turns is None else ctx.pairs.head(int(max_turns))
-    for pair in pairs.itertuples():
+    ckpt = _EqualiseCheckpoint(
+        checkpoint_dir, prefix, mode, n_pairs=len(pairs), split=split_rows,
+        signature={"layers": [int(x) for x in layers], "alphas": [float(a) for a in alphas],
+                   "arms": list(arms), "cumulative": bool(cumulative),
+                   "generate_tokens": int(generate_tokens), "seed": int(seed),
+                   "n_pairs": int(len(pairs)), "split": split_rows is not None})
+    pairs_done = ckpt.start(rows, resume=resume)
+    for pair_idx, pair in enumerate(pairs.itertuples()):
+        if pair_idx < pairs_done:
+            continue
+        if pair_idx > pairs_done and (pair_idx - pairs_done) % flush_every == 0:
+            ckpt.commit(rows, pair_idx)
+        if stop_after_pairs is not None and pair_idx >= stop_after_pairs:
+            break
         clean_prompt = ctx.prompt(pair.row_id, pair.hint)
         corrupt_prompt = ctx.prompt(pair.row_id, pair.donor_hint)
         suffix, p_star = ctx.measurement(pair.row_id, clean_prompt)
@@ -631,12 +703,28 @@ def run_equalise_stage(
         corrupt_text = corrupt_prompt + suffix
 
         table = ctx.table(pair.row_id)
+        board = list(ctx.by_id.loc[pair.row_id, "candidates"])
         cache, clean_logits, n_positions = ctx.clean_cache(clean_text, p_read)
         ld_clean = logit_difference(clean_logits, table, str(pair.clean_target),
                                     str(pair.donor_target))
-        ld_corrupt = logit_difference(
-            ctx.corrupt_logits(corrupt_text, p_read), table,
-            str(pair.clean_target), str(pair.donor_target))
+        corrupt_cache = None
+        if "overwrite" in arms:
+            corrupt_cache, corrupt_logits, _ = ctx.clean_cache(corrupt_text, p_read)
+        else:
+            corrupt_logits = ctx.corrupt_logits(corrupt_text, p_read)
+        ld_corrupt = logit_difference(corrupt_logits, table,
+                                      str(pair.clean_target), str(pair.donor_target))
+
+        def _scores(logits):
+            scores = score_candidates(np.asarray(logits), table)
+            return [float(scores.get(w, np.nan)) for w in board]
+
+        readout = {"cand_words": board, "cand_logits_clean": _scores(clean_logits),
+                   "cand_logits_corrupt": _scores(corrupt_logits),
+                   "targets": [str(w) for w in ctx.by_id.loc[pair.row_id, "targets"]],
+                   "target": str(pair.clean_target),
+                   "counterfactual_word": str(pair.donor_target),
+                   "recorded_answer": ctx.recorded_answer(pair.row_id)}
 
         spans = span_positions(tokenizer, clean_prompt, hint=str(pair.hint),
                                candidates=list(ctx.by_id.loc[pair.row_id, "candidates"]))
@@ -644,21 +732,28 @@ def run_equalise_stage(
         spans = {w: (lo, hi) for w, (lo, hi) in spans.items() if hi <= n_positions}
         if hint_span is None or len(spans) < 2:
             continue
+        if split_rows is not None:
+            from .subspace import split_rows as _split
+            split_rows.extend(_split(model, cache, hint_span, spans, table,
+                                     row_id=int(pair.row_id), seed=seed))
 
         inputs = tokenizer(clean_text, return_tensors="pt").to(ctx.device)
         target, donor = str(pair.clean_target), str(pair.donor_target)
         top = len(cache) - 1
-        board = list(ctx.by_id.loc[pair.row_id, "candidates"])
         targets = {str(w) for w in ctx.by_id.loc[pair.row_id, "targets"]}
         # The unrelated words' hint-span states at every layer, from real runs
         # of this prompt with each word in the hint's place.
         unrel_words: List[str] = []
         unrel_states: List[Optional[List[np.ndarray]]] = []
-        if any(_is_unrelated(a) for a in arms):
+        wanted_words = {_unrelated_index(a) for a in arms} - {None}
+        if wanted_words:
             unrel_words = unrelated_hints(ctx.by_id.reset_index(), pair.row_id,
                                           exclude=(pair.hint, pair.donor_hint),
                                           board=board, seed=seed)
-            for word in unrel_words:
+            for k, word in enumerate(unrel_words):
+                if k not in wanted_words:      # no arm reads this word: no forward
+                    unrel_states.append(None)
+                    continue
                 prompt_u = ctx.prompt(pair.row_id, word)
                 span_u = span_positions(tokenizer, prompt_u, hint=word,
                                         candidates=board).get("hint")
@@ -713,22 +808,30 @@ def run_equalise_stage(
 
             def _unrel(arm, j):
                 """The arm's unrelated word's state at layer j, or None."""
-                if not _is_unrelated(arm):
+                k = _unrelated_index(arm)
+                if k is None:
                     return None
-                k = int(arm.rsplit("_", 1)[1])
                 states = unrel_states[k] if k < len(unrel_states) else None
                 return None if states is None else states[j]
 
+            def _overwrite_sites(j):
+                """Every candidate token and its state in the corrupted run."""
+                positions = [q for lo, hi in spans.values() for q in range(lo, hi)]
+                return positions, [corrupt_cache[j][0, q] for q in positions]
+
             for alpha in alphas:
-                vectors = {arm: _arm_vectors(arm, candidates, hint_vec, alpha=float(alpha),
-                                             target=target, donor=donor, seed=seed,
-                                             direction=_unrel(arm, layer))
+                vectors = {arm: (_pooled_spans(corrupt_cache[layer][0], spans)
+                                 if arm == "overwrite" else
+                                 _arm_vectors(arm, candidates, hint_vec, alpha=float(alpha),
+                                              target=target, donor=donor, seed=seed,
+                                              direction=_unrel(arm, layer)))
                            for arm in arms
-                           if not _is_unrelated(arm) or _unrel(arm, layer) is not None}
-                # Per (layer, candidate) distances and signs equalise moved,
-                # replayed by the matched controls in the cumulative mode.
-                realised: Dict = {}
-                sites = {arm: _rotated_sites(hidden, spans, vectors[arm]) for arm in vectors}
+                           if _unrelated_index(arm) is None or _unrel(arm, layer) is not None}
+                # Per (layer, candidate) distances and signs each primary arm
+                # moved, replayed by its matched controls in the cumulative mode.
+                realised: Dict[str, Dict] = {"equalise": {}, "promote": {}}
+                sites = {arm: (_overwrite_sites(layer) if arm == "overwrite" else
+                               _rotated_sites(hidden, spans, vectors[arm])) for arm in vectors}
                 live = [arm for arm in vectors if sites[arm][0]]
                 # One forward with one batch row per arm, or one forward per arm.
                 groups = [live] if batch_arms else [[arm] for arm in live]
@@ -745,15 +848,18 @@ def run_equalise_stage(
                             # equalise row records its distances before the
                             # displacement row replays them.
                             for r, arm in enumerate(group):
-                                if cumulative:
+                                if arm == "overwrite":
+                                    positions, values = (_overwrite_sites(j) if cumulative
+                                                         else sites[arm])
+                                    hook = _row_patch_hook(
+                                        r, positions, torch.stack(values).to(hidden.dtype))
+                                elif cumulative:
                                     hook = _geometry_hook(
                                         spans, hint_span, arm, alpha=float(alpha),
                                         target=target, donor=donor, seed=seed,
                                         layer_index=j,
-                                        record=realised if arm == "equalise" else None,
-                                        distances=(realised if (arm == "displacement"
-                                                                or _is_unrelated(arm))
-                                                   else None),
+                                        record=realised.get(arm),
+                                        distances=realised.get(_primary_of(arm)),
                                         direction=_unrel(arm, j),
                                         moved=moved[arm], row=r)
                                 else:
@@ -800,23 +906,26 @@ def run_equalise_stage(
                         "cos_donor_before": before[donor],
                         "cos_donor_after": after[donor],
                         "cos_pool_mean_before": pool_mean,
+                        "cos_max_before": float(max(before.values())),
                         "cumulative": bool(cumulative),
                         "layer_last": int(hooked[-1]),
                         # Total distance the pooled candidates were moved,
                         # summed over hooked layers and candidates.
-                        "moved_total": (moved_cum if cumulative else
+                        "moved_total": (np.nan if cumulative and arm == "overwrite"
+                                        else moved_cum if cumulative else
                                         sum(_moved(candidates, vectors[arm]).values())),
                         "max_abs_dcos_hint": float(max(abs(after[w] - before[w])
                                                        for w in candidates)),
                         "top1_is_target_before": bool(top1_target),
-                        "unrelated_word": (unrel_words[int(arm.rsplit("_", 1)[1])]
-                                           if _is_unrelated(arm) else ""),
+                        "unrelated_word": (unrel_words[_unrelated_index(arm)]
+                                           if _unrelated_index(arm) is not None else ""),
                         "cos_unrel_before": (float(np.mean(list(cosine_to(candidates, u_vec).values())))
                                              if u_vec is not None else np.nan),
                         "cos_unrel_after": (float(np.mean(list(cosine_to(new_vectors, u_vec).values())))
                                             if u_vec is not None else np.nan),
                     }
                     if generated is None:
+                        row.update(readout, cand_logits=_scores(logits))
                         row.update(_persistence(states, cache, layer, hint_span, spans,
                                                 target, donor))
                     else:
@@ -825,7 +934,84 @@ def run_equalise_stage(
                                     "correct": generated[1] in targets,
                                     "same_as_clean": generated[1] == clean_word})
                     rows.append(row)
+    if stop_after_pairs is None:
+        ckpt.commit(rows, len(pairs))
     return pd.DataFrame(rows)
+
+
+class _EqualiseCheckpoint:
+    """Shards of ``run_equalise_stage``'s rows (and split rows) plus a manifest.
+
+    A no-op without a directory. ``commit`` writes only what was added since
+    the last commit, so a flush costs the new turns and not the whole run.
+    """
+
+    def __init__(self, base_dir, prefix, mode, *, n_pairs, split, signature):
+        self.dir, self.mode, self.n_pairs = base_dir, mode, int(n_pairs)
+        self.rows_prefix = f"{prefix}_equalise"
+        self.split_prefix = f"{prefix}_equalise_split"
+        self.split, self.signature = split, signature
+        self.n_rows = self.n_split = 0
+
+    def _signature_path(self) -> str:
+        return os.path.join(self.dir, f"{self.rows_prefix}_{self.mode}_signature.json")
+
+    def clear(self) -> None:
+        from .. import checkpoint
+        if self.dir is None:
+            return
+        for prefix in (self.rows_prefix, self.split_prefix):
+            checkpoint.remove_ckpts(self.dir, prefix, self.mode, streams=("patch",))
+        checkpoint.remove_manifest(self.dir, self.rows_prefix, self.mode)
+        if os.path.exists(self._signature_path()):
+            os.remove(self._signature_path())
+
+    def start(self, rows, *, resume: bool) -> int:
+        """Load committed work into ``rows`` (and the split list); turns done."""
+        import json
+
+        from .. import checkpoint
+        if self.dir is None:
+            return 0
+        os.makedirs(self.dir, exist_ok=True)
+        manifest = checkpoint.read_manifest(self.dir, self.rows_prefix, self.mode) \
+            if resume else None
+        if manifest is None:
+            self.clear()
+            with open(self._signature_path(), "w") as f:
+                json.dump(self.signature, f, sort_keys=True)
+            return 0
+        with open(self._signature_path()) as f:
+            stored = json.load(f)
+        if stored != self.signature:
+            raise SystemExit(
+                f"--resume: the interrupted run used {stored}, this one "
+                f"{self.signature}; rerun without --resume to start over")
+        rows.extend(checkpoint.load_records(self.dir, self.rows_prefix, "patch", self.mode))
+        if self.split is not None:
+            self.split.extend(checkpoint.load_records(
+                self.dir, self.split_prefix, "patch", self.mode))
+            self.n_split = len(self.split)
+        self.n_rows = len(rows)
+        done = int(manifest.get("boards_done", 0))
+        print(f"  [resume] equalise: continuing at turn {done}/{self.n_pairs} "
+              f"({len(rows)} rows cached)")
+        return done
+
+    def commit(self, rows, done: int) -> None:
+        from .. import checkpoint
+        if self.dir is None:
+            return
+        checkpoint.write_records(rows[self.n_rows:], self.dir, self.rows_prefix,
+                                 "patch", self.mode, done)
+        self.n_rows = len(rows)
+        if self.split is not None:
+            checkpoint.write_records(self.split[self.n_split:], self.dir,
+                                     self.split_prefix, "patch", self.mode, done)
+            self.n_split = len(self.split)
+        checkpoint.write_manifest(
+            self.dir, self.rows_prefix, self.mode, n_boards=self.n_pairs,
+            boards_done=done, ckpt_committed=done, complete=(done == self.n_pairs))
 
 
 # Downstream horizons for the persistence columns: does an equalised geometry
@@ -884,6 +1070,15 @@ def _arm_vectors(arm: str, candidates, hint_vec, *, alpha: float, target: str,
         primary = equalise_cosines(candidates, hint_vec, alpha=alpha)
         return displacement_matched_rotation(candidates, hint_vec, reference=primary,
                                              seed=seed, order=sorted(candidates))
+    if arm == "promote":
+        return promote_cosine(candidates, hint_vec, donor, alpha=alpha)
+    if arm == "promote_control":
+        if direction is None:
+            raise ValueError(f"{arm}: no unrelated-word state")
+        primary = promote_cosine(candidates, hint_vec, donor, alpha=alpha)
+        return displacement_matched_rotation(
+            candidates, hint_vec, reference=primary, seed=seed, order=sorted(candidates),
+            direction=direction)
     if _is_unrelated(arm):
         if direction is None:
             raise ValueError(f"{arm}: no unrelated-word state")
@@ -937,11 +1132,11 @@ def _geometry_hook(spans, hint_span, arm: str, *, alpha: float, target: str,
         hint_vec = current[hint_span[0]:hint_span[1]].mean(0).double().cpu().numpy()
         candidates = _pooled_spans(current, spans)
         if target in candidates and donor in candidates:
-            if (arm == "displacement" or _is_unrelated(arm)) and distances is not None:
+            if _primary_of(arm) is not None and distances is not None:
                 new = displacement_matched_rotation(
                     candidates, hint_vec, seed=seed, order=sorted(candidates),
                     distances={w: distances.get((layer_index, w), 0.0) for w in candidates},
-                    direction=direction if _is_unrelated(arm) else None,
+                    direction=direction if _unrelated_index(arm) is not None else None,
                     signs=({w: distances.get(("sign", layer_index, w), 1.0) for w in candidates}
                            if _is_unrelated(arm) else None))
             else:

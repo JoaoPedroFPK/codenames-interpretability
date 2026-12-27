@@ -211,8 +211,12 @@ def _assert_same(batched, unbatched):
             np.testing.assert_allclose(batched[column].to_numpy(dtype=float),
                                        unbatched[column].to_numpy(dtype=float),
                                        atol=1e-5, rtol=0, equal_nan=True, err_msg=column)
+        elif column.startswith("cand_logits"):     # one list of scores per row
+            np.testing.assert_allclose(np.concatenate(batched[column].tolist()),
+                                       np.concatenate(unbatched[column].tolist()),
+                                       atol=1e-5, rtol=0, err_msg=column)
         else:
-            assert (batched[column] == unbatched[column]).all(), column
+            assert (batched[column].map(repr) == unbatched[column].map(repr)).all(), column
 
 
 @pytest.mark.parametrize("cumulative", [False, True])

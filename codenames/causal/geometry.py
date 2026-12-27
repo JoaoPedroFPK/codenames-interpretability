@@ -147,6 +147,35 @@ def swap_cosines(
     return out
 
 
+def promote_cosine(
+    vectors: Mapping[str, np.ndarray],
+    hint: np.ndarray,
+    word: str,
+    *,
+    alpha: float = 1.0,
+) -> Dict[str, np.ndarray]:
+    """Make ``word`` the closest candidate to the hint; the others are untouched.
+
+    The sufficiency test. ``word`` is rotated, within its plane with the hint,
+    to the highest cosine among the OTHER candidates plus one standard
+    deviation of the board's cosines, so it leads by a margin on the scale the
+    board itself shows. A word already past that mark is left where it is.
+    ``alpha`` interpolates from the observed cosine (0) to that one (1).
+    """
+    observed = cosine_to(vectors, hint)
+    if word not in observed:
+        raise KeyError(f"{word!r} must be a candidate")
+    others = [c for name, c in observed.items() if name != word]
+    out = {name: np.asarray(v, dtype=np.float64).copy() for name, v in vectors.items()}
+    if not others:
+        return out
+    wanted = min(max(others) + float(np.std(list(observed.values()))), 0.999)
+    if observed[word] < wanted:
+        out[word] = rotate_to_cosine(
+            vectors[word], hint, observed[word] + float(alpha) * (wanted - observed[word]))
+    return out
+
+
 def _orthogonal_direction(
     u: np.ndarray, v_perp_unit: np.ndarray, dim: int, rng: np.random.Generator,
 ) -> np.ndarray:

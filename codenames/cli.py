@@ -1490,7 +1490,7 @@ def _make_job_submit_parser(sp: "argparse._SubParsersAction") -> argparse.Argume
         ),
     )
     _add_store_args(p)
-    p.add_argument("--git-ref", default="probing",
+    p.add_argument("--git-ref", default="main",
                    help="Git ref the runner checks out before running the job.")
     p.add_argument("--timeout", type=int, default=6 * 3600,
                    help="Job timeout in seconds.")
@@ -1905,6 +1905,10 @@ def _make_causal_steer_parser(sp) -> argparse.ArgumentParser:
     p.add_argument("--overwrite", action="store_true",
                    help="Replace an existing output file. Without it the "
                         "command refuses to start when its output exists.")
+    p.add_argument("--resume", action="store_true",
+                   help="--intervention equalise: continue an interrupted run "
+                        "of the same command from its last committed turn "
+                        "(shards are flushed every 25 turns).")
     p.add_argument("--cumulative", action="store_true",
                    help="--intervention equalise only: each --layers entry is a "
                         "START layer; every arm is re-imposed at every block "
@@ -1913,9 +1917,15 @@ def _make_causal_steer_parser(sp) -> argparse.ArgumentParser:
                         "layer at once. Default names get a _cum tag.")
     p.add_argument("--arms", default=None,
                    help="--intervention equalise: comma-separated arms (default: "
-                        "equalise,hold_target,swap,displacement). The unrelated-word "
+                        "equalise,hold_target,swap,displacement). Also promote, "
+                        "promote_control and overwrite. The unrelated-word "
                         "control is unrelated_0,unrelated_1,unrelated_2; 'unrelated' "
                         "expands to all three.")
+    p.add_argument("--subspace-split", action="store_true",
+                   help="--intervention equalise: also write, per turn and layer of "
+                        "the clean run, the closest candidate inside and outside the "
+                        "span of the candidates' unembedding directions "
+                        "({output}_split.parquet). No extra forward passes.")
     p.add_argument("--max-turns", type=int, default=None,
                    help="--intervention equalise: keep only the first N pairs of "
                         "the draw (a subset of the same turns).")

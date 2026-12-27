@@ -321,7 +321,7 @@ from ..viz.style import OKABE_ITO  # noqa: E402
 ROLE_STYLE = {
     "hint":        {"label": "hint span",           "color": OKABE_ITO["bluish_green"],   "marker": "o"},
     "cand_target": {"label": "candidate (target)",  "color": OKABE_ITO["sky_blue"],       "marker": "v"},
-    "cand_donor":  {"label": "candidate (donor)",   "color": OKABE_ITO["orange"],         "marker": "s"},
+    "cand_donor":  {"label": "candidate (counterfactual)",  "color": OKABE_ITO["orange"],         "marker": "s"},
     "generation":  {"label": "answer positions",    "color": OKABE_ITO["reddish_purple"], "marker": "D"},
     "scaffold":    {"label": "generated tokens before $p_{read}$", "color": OKABE_ITO["vermillion"], "marker": "P"},
     "p_read":      {"label": "$p_{read}$ alone",    "color": "#000000",                   "marker": "X"},
@@ -493,7 +493,7 @@ def fig_causal(per_model: Dict[str, tuple], conc_by_layer: pd.DataFrame,
                          cmap="Blues", vmin=0, vmax=scan_clip)
         ax_h.set_xticks(range(len(shown)))
         pretty = {"hint": "hint span", "post_hint": "post-hint", "list_scaffold": "list scaffold",
-                  "cand_target": "cand. (target)", "cand_donor": "cand. (donor)",
+                  "cand_target": "cand. (target)", "cand_donor": "cand. (counterf.)",
                   "cand_other": "cand. (other)", "question": "question",
                   "final": "generating pos.", "generation": "answer pos."}
         ax_h.set_xticklabels([pretty.get(ROLES[i], ROLES[i]) for i in shown],
@@ -953,6 +953,349 @@ def fig_rotation(conc_by_layer: pd.DataFrame, lens_curves: pd.DataFrame,
 
 
 # ---------------------------------------------------------------------------
+# ICML figure set: drawn at the ICML text width so the point sizes below are
+# the printed ones (no text under 7 pt), one quantity per axis.
+# ---------------------------------------------------------------------------
+
+ICML_W = 6.75
+_ICML_RC = {"font.size": 8, "axes.labelsize": 8, "axes.titlesize": 8,
+            "xtick.labelsize": 7, "ytick.labelsize": 7, "legend.fontsize": 7}
+PEAK_COLOR = "#8a8a8a"
+HINT_PATCH_COLOR = "#1b7837"     # patch of the hint's tokens
+PREAD_PATCH_COLOR = "#222222"    # patch of the output position
+
+
+def _icml_fig():
+    plt = _paper_fig((ICML_W, 2.0))
+    plt.rcParams.update(_ICML_RC)
+    return plt
+
+
+def _panel_title(ax, letter: str, text: str) -> None:
+    ax.set_title(f"({letter}) {text}", loc="left", fontsize=8, pad=3)
+
+
+def _peak_layers(conc: pd.DataFrame, model: str) -> list:
+    g = conc[conc["model"] == model].sort_values("layer")
+    h = find_humps(g["top1_accuracy"].to_numpy())
+    gx = g["layer"].to_numpy()
+    return [int(gx[h[k]]) for k in ("hump1", "hump2") if h.get(k) is not None]
+
+
+def _mark_peaks(ax, peaks: Sequence[int], *, label_y: Optional[float] = None) -> None:
+    """Dotted rules at the two similarity peaks, named at the top when asked."""
+    for k, x in enumerate(peaks):
+        ax.axvline(x, color=PEAK_COLOR, lw=0.7, ls=":", zorder=1)
+        if label_y is not None:
+            ax.text(x + 0.4, label_y, f"peak {k + 1}", ha="left", va="top", fontsize=7,
+                    color="#555555")
+
+
+def _save(fig, plt, out_path: os.PathLike) -> Path:
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, bbox_inches="tight", pad_inches=0.02)
+    plt.close(fig)
+    return out
+
+
+def example_ranks(output_root: str, model: str, row_id: int, target: str, *,
+                  condition: str = "no_social") -> pd.DataFrame:
+    """One turn at every stored layer: the rank of ``target`` among the
+    candidates by cosine to the hint, and the closest candidate."""
+    from ..viz import loader
+    rec = loader.resolve_model(output_root, model)
+    cond = loader.load_condition(rec["dir"], rec["prefix"], condition, "mean")
+    idx = cond["index"]
+    rows = []
+    for layer, sel in idx[idx["row_id"] == row_id].groupby("layer"):
+        types = sel["word_type"].astype(str).to_numpy()
+        words = sel["word"].astype(str).str.lower().to_numpy()
+        vecs = cond["vectors"][sel.index.to_numpy()].astype(np.float64)
+        u = vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
+        cos = u @ u[int(np.flatnonzero(types == "hint")[0])]
+        cand = np.flatnonzero(types != "hint")
+        order = cand[np.argsort(-cos[cand])]
+        rows.append({"layer": int(layer), "n_candidates": len(cand),
+                     "rank": int(np.flatnonzero(words[order] == target)[0]) + 1,
+                     "closest": str(words[order[0]])})
+    return pd.DataFrame(rows).sort_values("layer").reset_index(drop=True)
+
+
+def fig_agreement_ranks(agree: pd.DataFrame, ranks: pd.DataFrame, *, out_path: os.PathLike,
+                        target: str, hint: str, example_model: str = "mistral",
+                        models: Sequence[str] = ("mistral", "qwen", "llama")) -> Path:
+    """(a) One turn: the rank of the target among the candidates by cosine to
+    the hint at every layer, with the closest word named where it is another
+    word. (b-d) Per model, on parseable turns: how often the closest word is
+    the model's answer, the level expected if the two were independent, and
+    the gap between them shaded; the two peaks are marked."""
+    plt = _icml_fig()
+    fig = plt.figure(figsize=(ICML_W, 3.05))
+    outer = fig.add_gridspec(2, 1, height_ratios=[0.4, 1.0], hspace=0.8, left=0.1, right=0.995)
+    tcol, ccol = "#1f6f8b", "#b5651d"
+    peaks_by_model = {}
+    for m in models:
+        t = agree[(agree["model"] == m) & (agree["quantity"] == "target_top1")].sort_values("layer")
+        h = find_humps(t["estimate"].to_numpy())
+        peaks_by_model[m] = [int(t["layer"].to_numpy()[h[k]]) for k in ("hump1", "hump2")]
+
+    ax = fig.add_subplot(outer[0])
+    n = int(ranks["n_candidates"].iloc[0])
+    ymax = int(ranks["rank"].max()) + 2        # the axis stops just past the worst rank
+    ax.plot(ranks["layer"], ranks["rank"], color=tcol, lw=1.2, marker="o", markersize=2.6, zorder=3)
+    _mark_peaks(ax, peaks_by_model[example_model])
+    for k, x in enumerate(peaks_by_model[example_model]):
+        ax.text(x + 0.4, ymax + 0.3, f"peak {k + 1}", ha="left", va="bottom", fontsize=7, color="#555555")
+    last = int(ranks["layer"].max())
+    notes = [(0, (6, 0), "left", "center"), (None, (0, -5), "center", "top"),
+             (last, (-6, -1), "right", "top")]
+    t = agree[(agree["model"] == example_model) & (agree["quantity"] == "target_top1")].sort_values("layer")
+    trough = int(t["layer"].to_numpy()[find_humps(t["estimate"].to_numpy())["trough"]])
+    for layer, off, ha, va in notes:
+        r = ranks[ranks["layer"] == (trough if layer is None else layer)].iloc[0]
+        if r["rank"] == 1:
+            continue
+        ax.annotate(r["closest"], (r["layer"], r["rank"]), xytext=off,
+                    textcoords="offset points", ha=ha, va=va, fontsize=7, color=ccol)
+    ax.set_ylim(ymax + 0.6, 0.2)
+    ax.set_yticks([t for t in (1, 3, 5, 7, 9, 11, 13, 15, 17) if t <= ymax])
+    ax.set_xlim(-0.6, last + 0.6)
+    ax.set_xlabel("Layer")
+    ax.set_ylabel(f"rank of\n{target}")
+    _panel_title(ax, "a", f"One {model_style(example_model)['label']} turn: hint \u201c{hint}\u201d, "
+                          f"target and answer \u201c{target}\u201d, {n} candidates")
+
+    bot = outer[1].subgridspec(1, len(models), wspace=0.08)
+    share = None
+    for j, m in enumerate(models):
+        ax = fig.add_subplot(bot[0, j], sharey=share)
+        share = share or ax
+        s = model_style(m)
+        a = agree[agree["model"] == m]
+
+        def q(name):
+            return a[a["quantity"] == name].sort_values("layer")
+        t_, g, ind, u = q("target_top1"), q("agree"), q("agree_independent"), q("uniform")
+        ax.fill_between(g["layer"], ind["estimate"].to_numpy(), g["estimate"].to_numpy(),
+                        color=s["color"], alpha=0.22, lw=0, zorder=1)
+        ax.plot(t_["layer"], t_["estimate"], color="#9a9a9a", lw=0.9, zorder=2)
+        ax.fill_between(g["layer"], g["profile_lo"], g["profile_hi"], color=s["color"], alpha=0.35,
+                        lw=0, zorder=2)
+        ax.plot(g["layer"], g["estimate"], color=s["color"], lw=1.4, zorder=3)
+        ax.plot(ind["layer"], ind["estimate"], color=s["color"], lw=0.9, ls="--", zorder=2)
+        ax.plot(u["layer"], u["estimate"], color="#222222", lw=0.7, ls=":", zorder=2)
+        _mark_peaks(ax, peaks_by_model[m], label_y=0.69)
+        ax.set_ylim(0, 0.7)
+        ax.set_xlim(-0.6, int(g["layer"].max()) + 0.6)
+        ax.set_xlabel("Layer")
+        _panel_title(ax, "bcd"[j], s["label"])
+        if j == 0:
+            ax.set_ylabel("fraction of\nparseable turns")
+        else:
+            plt.setp(ax.get_yticklabels(), visible=False)
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    handles = [Line2D([], [], color="#333333", lw=1.4, label="closest word is the model's answer"),
+               Line2D([], [], color="#333333", lw=0.9, ls="--", label="expected if independent"),
+               Patch(color="#333333", alpha=0.22, lw=0, label="agreement beyond independence"),
+               Line2D([], [], color="#9a9a9a", lw=0.9, label="closest word is a target"),
+               Line2D([], [], color="#222222", lw=0.7, ls=":", label="uniform pick")]
+    fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, -0.115), ncol=3,
+               frameon=False, fontsize=7, handlelength=1.8, columnspacing=1.4, handletextpad=0.4)
+    return _save(fig, plt, out_path)
+
+
+def fig_timing(conc_by_layer: pd.DataFrame, lens_curves: pd.DataFrame,
+               effects_by_model: Dict[str, pd.DataFrame], *, out_path: os.PathLike,
+               models: Sequence[str] = ("mistral", "qwen", "llama"),
+               pooling: str = "mean", condition: str = "no_social",
+               shuffle: Optional[pd.DataFrame] = None,
+               null_model: str = DECODER_NULL) -> Path:
+    """Two rows, one column per model. Top (fractions of turns): similarity
+    top-1 g(l) and the raw lens at p_read over the null level. Bottom (shares
+    of the logit difference): the patch of the hint's tokens and of p_read
+    alone. The two similarity peaks run through both rows."""
+    plt = _icml_fig()
+    fig, axes = plt.subplots(2, len(models), figsize=(ICML_W, 3.0), sharex="col", sharey="row")
+    axes = np.asarray(axes).reshape(2, len(models))
+    conc = conc_by_layer[(conc_by_layer["pooling"] == pooling)
+                         & (conc_by_layer["condition"] == condition)]
+    null = lens_curves[(lens_curves["model"] == null_model) & (lens_curves["lens"] == "raw")]
+    for j, m in enumerate(models):
+        s = model_style(m)
+        top, bot = axes[0, j], axes[1, j]
+        g = conc[conc["model"] == m].sort_values("layer")
+        peaks = _peak_layers(conc, m)
+        lo, hi = float(null["top1"].min()), float(null["ci_hi"].max())
+        if shuffle is not None:
+            sh = shuffle[shuffle["model"] == m]
+            if not sh.empty:
+                hi = max(hi, float(sh["top1_p97_5"].max()))
+        top.axhspan(lo, hi, color="#888888", alpha=0.25, lw=0, zorder=0)
+        top.plot(g["layer"], g["top1_accuracy"], color="#8a8a8a", lw=1.2, zorder=2)
+        L = lens_curves[(lens_curves["model"] == m) & (lens_curves["lens"] == "raw")].sort_values("layer")
+        top.fill_between(L["layer"], L["ci_lo"], L["ci_hi"], color=s["color"], alpha=0.25, lw=0)
+        top.plot(L["layer"], L["top1"], color=s["color"], lw=1.5, zorder=3)
+        T = lens_curves[(lens_curves["model"] == m) & (lens_curves["lens"] == "tuned")].sort_values("layer")
+        if not T.empty:
+            top.plot(T["layer"], T["top1"], color=s["color"], lw=0.8, ls=(0, (3, 2)), zorder=3)
+        top.set_ylim(0, 0.95)
+        _mark_peaks(top, peaks, label_y=0.93)
+        _panel_title(top, "abc"[j], s["label"])
+        cur = confirmatory_curve(effects_by_model[m], width=1)
+        bot.axhline(0.5, color="#444444", lw=0.6, ls="--", zorder=1)
+        for role, color, mk in (("hint", HINT_PATCH_COLOR, "o"), ("p_read", PREAD_PATCH_COLOR, "s")):
+            c = cur[cur["role"] == role].sort_values("layer")
+            bot.fill_between(c["layer"], c["lo"], c["hi"], color=color, alpha=0.2, lw=0)
+            bot.plot(c["layer"], c["e"], color=color, lw=1.2, marker=mk, markersize=2.2,
+                     markerfacecolor="white" if role == "hint" else color, markeredgewidth=0.7,
+                     zorder=3)
+        _mark_peaks(bot, peaks)
+        bot.set_ylim(-0.05, 1.08)
+        bot.set_xlim(-0.6, int(g["layer"].max()) + 0.6)
+        bot.set_xlabel("Layer")
+    axes[0, 0].set_ylabel("fraction of turns\nwith a target on top")
+    axes[1, 0].set_ylabel("share of logit\ndifference restored")
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    handles = [Line2D([], [], color="#8a8a8a", lw=1.2, label="closest word (similarity)"),
+               Line2D([], [], color="#333333", lw=1.5, label="lens at the output position"),
+               Line2D([], [], color="#333333", lw=0.8, ls=(0, (3, 2)), label="tuned lens"),
+               Patch(color="#888888", alpha=0.25, lw=0, label="null level"),
+               Line2D([], [], color=HINT_PATCH_COLOR, lw=1.2, marker="o", markersize=3,
+                      markerfacecolor="white", label="patch the hint's tokens"),
+               Line2D([], [], color=PREAD_PATCH_COLOR, lw=1.2, marker="s", markersize=3,
+                      label="patch the output position")]
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 1.0), ncol=6,
+               frameon=False, fontsize=7, handlelength=1.6, columnspacing=0.9, handletextpad=0.35)
+    fig.tight_layout(rect=(0, 0, 1, 0.94), h_pad=0.5, w_pad=0.6)
+    return _save(fig, plt, out_path)
+
+
+def overwrite_from_layer(overwrite: pd.DataFrame, sweep: pd.DataFrame, layer: int, *,
+                         n_boot: int = 2000, seed: int = 2026) -> Dict[str, float]:
+    """Percentage of the logit difference removed when every candidate is
+    overwritten with its corrupted-run state from ``layer`` through the last
+    block, on the equalising runs' scale: ratio of sums over the turns shared
+    with the sweep, each turn's clean-minus-corrupt difference taken from the
+    sweep; bootstrap over turns."""
+    d = sweep[(sweep["arm"] == "equalise") & (sweep["layer"] == layer)].set_index("row_id")
+    D = d["ld_clean"] - d["ld_corrupt"]
+    e = overwrite[(overwrite["layer"] == layer) & (overwrite["role"] == "cand_all")].set_index("row_id")["effect"]
+    j = pd.concat([e, D], axis=1, keys=["e", "D"]).dropna()
+    j = j[np.isfinite(j["e"])]
+    num, den = (j["e"] * j["D"]).to_numpy(), j["D"].to_numpy()
+    idx = np.random.default_rng(seed).integers(0, len(j), (n_boot, len(j)))
+    boot = 100 * num[idx].sum(axis=1) / den[idx].sum(axis=1)
+    return {"estimate": 100 * num.sum() / den.sum(), "lo": float(np.percentile(boot, 2.5)),
+            "hi": float(np.percentile(boot, 97.5)), "n": len(j)}
+
+
+def fig_dependence(cells: pd.DataFrame, overwrite: Dict[str, Dict[int, Dict[str, float]]], *,
+                   out_path: os.PathLike, models: Sequence[str] = ("mistral", "qwen", "llama"),
+                   width: float = 3.3, height: float = 2.2) -> Path:
+    """The interventions applied at every layer from a peak through the last
+    block. Left: percentage of the logit difference removed by equalising the
+    cosines and by the unrelated-word control (95% intervals over clue-giver
+    profiles). Right, on its own scale: the same for overwriting every
+    candidate with its corrupted-run state."""
+    plt = _icml_fig()
+    fig, (ax, axo) = plt.subplots(1, 2, figsize=(width, height), sharey=True,
+                                  gridspec_kw={"width_ratios": [1.55, 1.0], "wspace": 0.08})
+    c = cells[cells["run"] == "unrelated_cum"]
+    ys, labels, y = [], [], 0.0
+    for k in (0, 1):
+        for m in models:
+            s = model_style(m)
+            layer = sorted(overwrite[m])[k]
+            row = c[(c["model"] == m) & (c["layer"] == layer)].set_index("quantity")
+            E, U = row.loc["equalise"], row.loc["unrelated"]
+            ax.errorbar(E["estimate"], y - 0.14, xerr=[[E["estimate"] - E["profile_lo"]],
+                                                        [E["profile_hi"] - E["estimate"]]],
+                        fmt=s["marker"], color=s["color"], ms=4.5, lw=1.0, capsize=0, zorder=3)
+            ax.errorbar(U["estimate"], y + 0.14, xerr=[[U["estimate"] - U["profile_lo"]],
+                                                        [U["profile_hi"] - U["estimate"]]],
+                        fmt=s["marker"], color=s["color"], mfc="white", ms=4.5, lw=1.0, capsize=0,
+                        zorder=3)
+            o = overwrite[m][layer]
+            axo.barh(y, o["estimate"], height=0.5, color=s["color"], alpha=0.55, lw=0, zorder=2)
+            axo.text(o["estimate"] + 2, y, f"{o['estimate']:.0f}", va="center", ha="left", fontsize=7)
+            ys.append(y)
+            labels.append(f"{s['label']}, layer {layer}")
+            y += 1.0
+        y += 0.75
+    for a in (ax, axo):
+        a.axvline(0, color="#444444", lw=0.6, zorder=1)
+    n = len(models)
+    for k, name in enumerate(("from the first peak onward", "from the second peak onward")):
+        ax.text(0.02, ys[k * n] - 0.58, name, transform=ax.get_yaxis_transform(), ha="left",
+                va="bottom", fontsize=7, fontstyle="italic", color="#333333")
+    ax.set_yticks(ys)
+    ax.set_yticklabels(labels)
+    ax.set_ylim(ys[-1] + 0.6, ys[0] - 1.2)
+    ax.set_xlim(-2.2, 8.2)
+    ax.set_xticks([-2, 0, 2, 4, 6, 8])
+    axo.set_xlim(0, 92)
+    axo.set_xticks([0, 25, 50, 75])
+    axo.tick_params(axis="y", length=0)
+    ax.set_xlabel("logit difference\nremoved (%)")
+    axo.set_xlabel("removed by\noverwriting (%)")
+    from matplotlib.lines import Line2D
+    handles = [Line2D([], [], ls="none", marker="o", ms=4.5, color="#333333", label="equalising the cosines"),
+               Line2D([], [], ls="none", marker="o", ms=4.5, color="#333333", mfc="white",
+                      label="unrelated-word control")]
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 1.0), ncol=2,
+               frameon=False, fontsize=7, handletextpad=0.2, columnspacing=1.0)
+    fig.subplots_adjust(top=0.86, bottom=0.2)
+    return _save(fig, plt, out_path)
+
+
+def fig_single_layer(conc_by_layer: pd.DataFrame, sweeps: Dict[str, pd.DataFrame], *,
+                     out_path: os.PathLike, unrelated: Optional[Dict[str, pd.DataFrame]] = None,
+                     models: Sequence[str] = ("mistral", "qwen", "llama"),
+                     pooling: str = "mean", condition: str = "no_social",
+                     n_boot: int = 2000) -> Path:
+    """Equalising at one layer: percentage of the logit difference removed at
+    p_read (model colour, 95% band), the random control (dashed) and the
+    unrelated-word control (diamonds), with the similarity peaks marked."""
+    plt = _icml_fig()
+    fig, axes = plt.subplots(1, len(models), figsize=(ICML_W, 1.95), sharey=True)
+    conc = conc_by_layer[(conc_by_layer["pooling"] == pooling)
+                         & (conc_by_layer["condition"] == condition)]
+    for j, (ax, m) in enumerate(zip(axes, models)):
+        s = model_style(m)
+        sw = sweeps[m]
+        ax.axhline(0, color="#444444", lw=0.6, zorder=1)
+        eq = rotation_curve(sw, "equalise", n_boot=n_boot)
+        ctl = rotation_curve(sw, "displacement", n_boot=n_boot)
+        ax.fill_between(eq["layer"], eq["lo"], eq["hi"], color=s["color"], alpha=0.25, lw=0)
+        ax.plot(eq["layer"], eq["effect"], color=s["color"], lw=1.4, zorder=3)
+        ax.plot(ctl["layer"], ctl["effect"], color="#666666", lw=1.0, ls="--", zorder=2)
+        ur = (unrelated or {}).get(m)
+        if ur is not None:
+            uc = unrelated_curve(ur, n_boot=n_boot)
+            ax.errorbar(uc["layer"], uc["effect"], yerr=[uc["effect"] - uc["lo"], uc["hi"] - uc["effect"]],
+                        fmt="D", ms=3.2, mfc="white", mec="#222222", mew=0.8, ecolor="#222222",
+                        elinewidth=0.7, capsize=0, zorder=4)
+        ax.set_ylim(-2.4, 5.4)
+        _mark_peaks(ax, _peak_layers(conc, m), label_y=5.3)
+        ax.set_xlim(-0.6, int(eq["layer"].max()) + 0.6)
+        ax.set_xlabel("Layer")
+        _panel_title(ax, "abc"[j], s["label"])
+    axes[0].set_ylabel("logit difference\nremoved (%)")
+    from matplotlib.lines import Line2D
+    handles = [Line2D([], [], color="#333333", lw=1.4, label="equalising at one layer"),
+               Line2D([], [], color="#666666", lw=1.0, ls="--", label="random control"),
+               Line2D([], [], ls="none", marker="D", ms=3.2, mfc="white", mec="#222222", mew=0.8,
+                      label="unrelated-word control")]
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 1.0), ncol=3,
+               frameon=False, fontsize=7, handlelength=1.8, columnspacing=1.2, handletextpad=0.4)
+    fig.tight_layout(rect=(0, 0, 1, 0.9), w_pad=0.6)
+    return _save(fig, plt, out_path)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -962,7 +1305,8 @@ def _read(path: str) -> Optional[pd.DataFrame]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--fig", required=True, choices=("geometry", "lens", "causal", "triangulation", "rotation", "agreement"))
+    ap.add_argument("--fig", required=True, choices=("geometry", "lens", "causal", "triangulation", "rotation", "agreement",
+                             "agreement-ranks", "timing", "dependence", "single-layer"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--analysis-dir", default="output/analysis")
     ap.add_argument("--lens-dir", default="output/lens_analysis")
@@ -1066,6 +1410,56 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         out = fig_agreement(_read(os.path.join(a.analysis_dir, f"answer_agreement_{a.condition}.csv")),
                             panels, out_path=a.out, target=e["target"], hint=e["hint"],
                             models=tuple(a.models.split(",")))
+        print(f"wrote {out}")
+    elif a.fig == "agreement-ranks":
+        e = EXAMPLE_TURN
+        out = fig_agreement_ranks(
+            _read(os.path.join(a.analysis_dir, f"answer_agreement_{a.condition}.csv")),
+            example_ranks("output", e["model"], e["row_id"], e["target"], condition=a.condition),
+            out_path=a.out, target=e["target"], hint=e["hint"], example_model=e["model"],
+            models=tuple(a.models.split(",")))
+        print(f"wrote {out}")
+    elif a.fig == "timing":
+        models = tuple(a.models.split(","))
+        effects = {m: pd.read_parquet(os.path.join(
+            "output", f"{m}_outputs", f"{m}_causal_effects_grid_counterfactual_{a.condition}.parquet"))
+            for m in models}
+        out = fig_timing(
+            _read(os.path.join(a.analysis_dir, "analysis_concordance_by_layer.csv")),
+            _read(os.path.join(a.lens_dir, f"lens_curves_answer_{a.condition}.csv")),
+            effects, out_path=a.out, models=models, pooling=a.pooling, condition=a.condition,
+            shuffle=_read(os.path.join(a.lens_dir, f"lens_shuffle_control_answer_{a.condition}.csv")))
+        print(f"wrote {out}")
+    elif a.fig == "dependence":
+        models = tuple(a.models.split(","))
+        cells = _read(os.path.join(a.analysis_dir, f"rotation_cells_{a.condition}.csv"))
+        overwrite = {}
+        for m in models:
+            base = os.path.join("output", f"{m}_outputs")
+            ow = pd.read_parquet(os.path.join(
+                base, f"{m}_causal_effects_grid_counterfactual_cumoverwrite_{a.condition}_noise.parquet"))
+            sw = pd.read_parquet(os.path.join(base, f"{m}_causal_equalise_sweep_{a.condition}.parquet"),
+                                 columns=["row_id", "layer", "arm", "ld_clean", "ld_corrupt"])
+            overwrite[m] = {int(l): overwrite_from_layer(ow, sw, int(l)) for l in sorted(ow["layer"].unique())}
+            for l, o in overwrite[m].items():
+                print(f"overwrite {m} from layer {l}: {o['estimate']:.2f} [{o['lo']:.2f}, {o['hi']:.2f}] n={o['n']}")
+        out = fig_dependence(cells, overwrite, out_path=a.out, models=models)
+        print(f"wrote {out}")
+    elif a.fig == "single-layer":
+        models = tuple(a.models.split(","))
+        cols = ["row_id", "layer", "arm", "ld_clean", "ld_corrupt", "ld_intervened"]
+        sweeps = {m: pd.read_parquet(os.path.join(
+            "output", f"{m}_outputs", f"{m}_causal_equalise_sweep_{a.condition}.parquet"), columns=cols)
+            for m in models}
+        unrelated = {}
+        for m in models:
+            pq = os.path.join("output", f"{m}_outputs", f"{m}_causal_equalise_unrelated_{a.condition}.parquet")
+            if os.path.exists(pq):
+                unrelated[m] = pd.read_parquet(pq, columns=cols)
+        out = fig_single_layer(
+            _read(os.path.join(a.analysis_dir, "analysis_concordance_by_layer.csv")),
+            sweeps, out_path=a.out, unrelated=unrelated, models=models,
+            pooling=a.pooling, condition=a.condition)
         print(f"wrote {out}")
     elif a.fig == "rotation":
         models = tuple(a.models.split(","))

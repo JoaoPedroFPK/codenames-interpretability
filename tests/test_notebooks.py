@@ -28,7 +28,7 @@ def test_causal_notebook_defaults_to_the_pilot_gate():
 
 def test_causal_notebook_pins_the_branch():
     src = _causal_source()
-    assert 'REPO_BRANCH = "probing"' in src
+    assert 'REPO_BRANCH = "main"' in src
 
 
 def test_causal_notebook_pilot_uses_the_secondary_condition():
