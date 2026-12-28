@@ -22,7 +22,9 @@ before the runs (paper repo, ``prereg/2026-12-26_answer_readout_and_promotion.md
     python -m codenames.analysis.answer_readout --models mistral,qwen,llama
 
 Writes ``answer_readout_<cond>.csv`` and ``subspace_split_<cond>.csv`` (and
-``subspace_rise_<cond>.csv``) to the analysis directory.
+``subspace_rise_<cond>.csv``) to the analysis directory, and
+``generation_check_<cond>.csv`` when the generation run on a subset of the
+same turns is present.
 """
 from __future__ import annotations
 
@@ -198,6 +200,88 @@ def rise_retained(split: pd.DataFrame, targets: pd.Series, *, low: int, high: in
                          for q, (e, tl, th, pl, ph) in res.items()])
 
 
+# ------------------------------------------------------------ generated answers
+
+def _word(value) -> str:
+    return "" if value is None or value != value else str(value).strip().lower()
+
+
+def generation_check(gen: pd.DataFrame, score: pd.DataFrame, layers, cluster: pd.Series,
+                     *, n_boot: int = N_BOOT) -> pd.DataFrame:
+    """The arms read on the decoded answer, and its agreement with the scores.
+
+    ``changed`` (G): share of turns whose generated answer differs from the
+    clean generation; an unparseable answer under an arm counts as changed,
+    and turns whose clean generation is unparseable are left out of G and
+    counted. ``agrees`` (A): share of all turns whose generated answer is the
+    top-scoring candidate of the score-based run under the same arm.
+    ``is_promoted`` (P_gen): share of all turns whose generated answer is the
+    promoted word. Rules: paper repo, prereg addendum of 2026-12-27.
+    """
+    clean_word = gen[gen["arm"] == "clean"].set_index("row_id")["generated_word"].map(_word)
+    out = []
+    for layer in layers:
+        g = gen[(gen["layer"] == layer) & (gen["arm"] != "clean")]
+        s = score[(score["layer"] == layer) & (score["alpha"] == 1.0)]
+        s = s[s["row_id"].isin(clean_word.index)].set_index(["row_id", "arm"])
+        rows = {}
+        for r in g.itertuples():
+            if (r.row_id, r.arm) not in s.index:
+                continue
+            ref = s.loc[(r.row_id, r.arm)]
+            words = [str(w).lower() for w in ref["cand_words"]]
+            base_word = clean_word[r.row_id]
+            base = rows.setdefault(r.row_id, {
+                "one": 1.0, "parsed_clean": float(base_word != ""),
+                "agree_clean": float(base_word == words[int(np.argmax(
+                    np.asarray(ref["cand_logits_clean"], dtype=float)))]),
+                "promoted_clean": float(base_word == str(ref["counterfactual_word"]).lower())})
+            word = _word(r.generated_word)
+            arm = "unrelated" if r.arm.startswith("unrelated_") else r.arm
+            top = words[int(np.argmax(np.asarray(ref["cand_logits"], dtype=float)))]
+            for key, value in {
+                    f"changed_{arm}": base["parsed_clean"] * float(word != base_word),
+                    f"unparsed_{arm}": float(word == ""),
+                    f"agree_{arm}": float(word == top),
+                    f"promoted_{arm}": float(word == str(ref["counterfactual_word"]).lower()),
+            }.items():
+                base.setdefault(key, []).append(value)
+        frame = pd.DataFrame.from_dict(rows, orient="index")
+        if frame.empty:
+            continue
+        for column in frame.columns:
+            if frame[column].map(lambda v: isinstance(v, list)).any():
+                frame[column] = frame[column].map(np.mean)
+        frame.index.name = "row_id"
+        arms = [a for a in ARMS if f"changed_{a}" in frame.columns]
+        stats = {"agrees:clean": lambda t: 100 * t["agree_clean"] / t["one"],
+                 "unparsed:clean": lambda t: 100 * (t["one"] - t["parsed_clean"]) / t["one"],
+                 "is_promoted:clean": lambda t: 100 * t["promoted_clean"] / t["one"]}
+        for arm in arms:
+            stats[f"changed:{arm}"] = (
+                lambda c: lambda t: 100 * t[f"changed_{c}"] / t["parsed_clean"])(arm)
+            stats[f"agrees:{arm}"] = (lambda c: lambda t: 100 * t[f"agree_{c}"] / t["one"])(arm)
+            stats[f"unparsed:{arm}"] = (
+                lambda c: lambda t: 100 * t[f"unparsed_{c}"] / t["one"])(arm)
+        if {"equalise", "unrelated"} <= set(arms):
+            stats["changed:equalise-unrelated"] = lambda t: 100 * (
+                t["changed_equalise"] - t["changed_unrelated"]) / t["parsed_clean"]
+        if {"promote", "promote_control"} <= set(arms):
+            for arm in ("promote", "promote_control"):
+                stats[f"is_promoted:{arm}"] = (
+                    lambda c: lambda t: 100 * t[f"promoted_{c}"] / t["one"])(arm)
+            stats["is_promoted:promote-control"] = lambda t: 100 * (
+                t["promoted_promote"] - t["promoted_promote_control"]) / t["one"]
+        for q, (e, tl, th, pl, ph) in boot_stats(frame, stats, cluster=cluster,
+                                                 n_boot=n_boot).items():
+            quantity, arm = q.split(":")
+            out.append({"layer": int(layer), "quantity": quantity, "arm": arm,
+                        "n": len(frame), "n_parsed_clean": int(frame["parsed_clean"].sum()),
+                        "estimate": e, "turn_lo": tl, "turn_hi": th,
+                        "profile_lo": pl, "profile_hi": ph})
+    return pd.DataFrame(out)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--models", default="mistral,qwen,llama")
@@ -207,10 +291,12 @@ def main(argv=None) -> int:
     ap.add_argument("--condition", default="no_social")
     ap.add_argument("--suffix", default="answer_cum",
                     help="Run tag: <model>_causal_equalise_<suffix>_<condition>.parquet")
+    ap.add_argument("--gen-suffix", default="answer_gen_cum",
+                    help="Run tag of the generation run on a subset of the same turns.")
     ap.add_argument("--n-boot", type=int, default=N_BOOT)
     a = ap.parse_args(argv)
     cluster = giver_profiles(pd.read_csv(a.corpus))
-    tables, checks, curves, rises = [], [], [], []
+    tables, checks, curves, rises, gens = [], [], [], [], []
     for m in a.models.split(","):
         path = os.path.join(a.output_dir, f"{m}_outputs",
                             f"{m}_causal_equalise_{a.suffix}_{a.condition}.parquet")
@@ -220,6 +306,10 @@ def main(argv=None) -> int:
         df = pd.read_parquet(path)
         tables.append(cells(df, CUM_STARTS[m], cluster, n_boot=a.n_boot).assign(model=m))
         checks.append(manipulation_checks(df).assign(model=m))
+        gen_path = path.replace(f"_{a.suffix}_", f"_{a.gen_suffix}_")
+        if os.path.exists(gen_path):
+            gens.append(generation_check(pd.read_parquet(gen_path), df, CUM_STARTS[m],
+                                         cluster, n_boot=a.n_boot).assign(model=m))
         split_path = path.replace(".parquet", "_split.parquet")
         if os.path.exists(split_path):
             split = pd.read_parquet(split_path)
@@ -234,7 +324,8 @@ def main(argv=None) -> int:
     os.makedirs(a.analysis_dir, exist_ok=True)
     pd.set_option("display.width", 220)
     for name, parts in (("answer_readout", tables), ("answer_readout_checks", checks),
-                        ("subspace_split", curves), ("subspace_rise", rises)):
+                        ("subspace_split", curves), ("subspace_rise", rises),
+                        ("generation_check", gens)):
         if parts:
             frame = pd.concat(parts)
             frame.to_csv(os.path.join(a.analysis_dir, f"{name}_{a.condition}.csv"), index=False)
