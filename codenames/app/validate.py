@@ -68,7 +68,7 @@ def expected_checks() -> List[tuple]:
             lambda a, f, h=half: int(np.argmax(a["geometry"]["top1"][:h + 1])))
         add(m, f"second peak = argmax top-1 over L{half + 1}-{last}", p2, 0,
             lambda a, f, h=half: int(h + 1 + np.argmax(a["geometry"]["top1"][h + 1:])))
-    # Peak separation margin (thesis Table 6.2 / Llama T6)
+    # Peak separation margin, per model
     for m, layer, v, tol in (("mistral", 5, .083, H3), ("qwen", 10, .095, H3),
                              ("llama", 5, .0908, H4)):
         add(m, f"raw margin L{layer} (peak)", v, tol, lambda a, f, L=layer: a["geometry"]["margin"][L])
