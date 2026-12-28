@@ -439,6 +439,7 @@ def cmd_steer(args) -> int:
             generation_csv=_generation_csv(args, paths),
             cumulative=bool(getattr(args, "cumulative", False)),
             arms=arms, max_turns=getattr(args, "max_turns", None),
+            skip_turns=int(getattr(args, "skip_turns", 0) or 0),
             generate_tokens=int(getattr(args, "generate_tokens", 0) or 0),
             checkpoint_dir=ckpt_dir, prefix=ckpt_prefix,
             resume=bool(getattr(args, "resume", False)),

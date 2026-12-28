@@ -63,7 +63,9 @@ UNRELATED_ARMS = tuple(f"unrelated_{k}" for k in range(N_UNRELATED))
 # by its state in the corrupted run: the scale the geometric arms are set
 # beside, now in the same run and with the same readout.
 PROMOTE_ARMS = ("promote", "promote_control")
-ALL_EQUALISE_ARMS = EQUALISE_ARMS + UNRELATED_ARMS + PROMOTE_ARMS + ("overwrite",)
+# ``noop`` is equalising with strength 0 through the same code path: the noise
+# floor of a readout (added 2026-12-28, prereg addendum of that date).
+ALL_EQUALISE_ARMS = EQUALISE_ARMS + UNRELATED_ARMS + PROMOTE_ARMS + ("overwrite", "noop")
 
 
 def _is_unrelated(arm: str) -> bool:
@@ -571,6 +573,7 @@ def run_equalise_stage(
     device: Optional[str] = None, generation_csv: Optional[str] = None,
     cumulative: bool = False, batch_arms: bool = True,
     arms: Sequence[str] = EQUALISE_ARMS, max_turns: Optional[int] = None,
+    skip_turns: int = 0,
     generate_tokens: int = 0, split_rows: Optional[List[Dict[str, object]]] = None,
     checkpoint_dir: Optional[str] = None, prefix: str = "causal",
     resume: bool = False, flush_every: int = 25,
@@ -680,13 +683,15 @@ def run_equalise_stage(
     decoder_layers = _decoder_layers(model)
 
     rows: List[Dict[str, object]] = []
-    pairs = ctx.pairs if max_turns is None else ctx.pairs.head(int(max_turns))
+    pairs = ctx.pairs.iloc[int(skip_turns):]      # extend a run made with max_turns
+    pairs = pairs if max_turns is None else pairs.head(int(max_turns))
     ckpt = _EqualiseCheckpoint(
         checkpoint_dir, prefix, mode, n_pairs=len(pairs), split=split_rows,
         signature={"layers": [int(x) for x in layers], "alphas": [float(a) for a in alphas],
                    "arms": list(arms), "cumulative": bool(cumulative),
                    "generate_tokens": int(generate_tokens), "seed": int(seed),
-                   "n_pairs": int(len(pairs)), "split": split_rows is not None})
+                   "n_pairs": int(len(pairs)), "skip_turns": int(skip_turns),
+                   "split": split_rows is not None})
     pairs_done = ckpt.start(rows, resume=resume)
     for pair_idx, pair in enumerate(pairs.itertuples()):
         if pair_idx < pairs_done:
@@ -1074,6 +1079,8 @@ def _arm_vectors(arm: str, candidates, hint_vec, *, alpha: float, target: str,
     """
     if arm == "equalise":
         return equalise_cosines(candidates, hint_vec, alpha=alpha)
+    if arm == "noop":
+        return equalise_cosines(candidates, hint_vec, alpha=0.0)
     if arm == "hold_target":
         return equalise_cosines(candidates, hint_vec, alpha=alpha, hold=(target,))
     if arm == "swap":

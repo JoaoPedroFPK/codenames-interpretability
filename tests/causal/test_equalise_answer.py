@@ -184,3 +184,18 @@ def test_the_corrupted_run_is_forced_with_the_replacement_hint(tiny, monkeypatch
     hints = set(_frame()["output"])
     assert len(seen) == out["row_id"].nunique()
     assert all(clean in hints and donor in hints and clean != donor for clean, donor in seen)
+
+
+def test_skip_turns_continues_where_max_turns_stopped(tiny):
+    whole = _run(tiny, arms=("equalise",), layers=[1])
+    head = _run(tiny, arms=("equalise",), layers=[1], max_turns=2)
+    tail = _run(tiny, arms=("equalise",), layers=[1], skip_turns=2)
+    assert list(head["row_id"]) + list(tail["row_id"]) == list(whole["row_id"])
+
+
+def test_noop_arm_leaves_scores_and_generated_answers_unchanged(tiny):
+    out = _run(tiny, arms=("equalise", "noop"), layers=[1], cumulative=True)
+    noop = out[out["arm"] == "noop"]
+    assert len(noop) and np.allclose(noop["ld_intervened"], noop["ld_clean"], atol=1e-4)
+    gen = _run(tiny, arms=("equalise", "noop"), layers=[1], cumulative=True, generate_tokens=4)
+    assert gen[gen["arm"] == "noop"]["same_as_clean"].all()

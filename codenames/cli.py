@@ -1926,6 +1926,9 @@ def _make_causal_steer_parser(sp) -> argparse.ArgumentParser:
                         "the clean run, the closest candidate inside and outside the "
                         "span of the candidates' unembedding directions "
                         "({output}_split.parquet). No extra forward passes.")
+    p.add_argument("--skip-turns", type=int, default=0,
+                   help="--intervention equalise: skip the first N pairs of the draw, "
+                        "to extend a run made with --max-turns N.")
     p.add_argument("--max-turns", type=int, default=None,
                    help="--intervention equalise: keep only the first N pairs of "
                         "the draw (a subset of the same turns).")
