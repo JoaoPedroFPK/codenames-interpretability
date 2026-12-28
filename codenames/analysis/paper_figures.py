@@ -1194,7 +1194,10 @@ def overwrite_from_layer(overwrite: pd.DataFrame, sweep: pd.DataFrame, layer: in
 
 def fig_dependence(cells: pd.DataFrame, overwrite: Dict[str, Dict[int, Dict[str, float]]], *,
                    out_path: os.PathLike, models: Sequence[str] = ("mistral", "qwen", "llama"),
-                   width: float = 3.3, height: float = 2.2) -> Path:
+                   width: float = 3.3, height: float = 2.2,
+                   xlabel: str = "logit difference\nremoved (%)",
+                   overwrite_xlabel: str = "removed by\noverwriting (%)",
+                   xlim=(-2.2, 8.2), xticks=(-2, 0, 2, 4, 6, 8)) -> Path:
     """The interventions applied at every layer from a peak through the last
     block. Left: percentage of the logit difference removed by equalising the
     cosines and by the unrelated-word control (95% intervals over clue-giver
@@ -1234,13 +1237,13 @@ def fig_dependence(cells: pd.DataFrame, overwrite: Dict[str, Dict[int, Dict[str,
     ax.set_yticks(ys)
     ax.set_yticklabels(labels)
     ax.set_ylim(ys[-1] + 0.6, ys[0] - 1.2)
-    ax.set_xlim(-2.2, 8.2)
-    ax.set_xticks([-2, 0, 2, 4, 6, 8])
+    ax.set_xlim(*xlim)
+    ax.set_xticks(list(xticks))
     axo.set_xlim(0, 92)
     axo.set_xticks([0, 25, 50, 75])
     axo.tick_params(axis="y", length=0)
-    ax.set_xlabel("logit difference\nremoved (%)")
-    axo.set_xlabel("removed by\noverwriting (%)")
+    ax.set_xlabel(xlabel)
+    axo.set_xlabel(overwrite_xlabel)
     from matplotlib.lines import Line2D
     handles = [Line2D([], [], ls="none", marker="o", ms=4.5, color="#333333", label="equalising the cosines"),
                Line2D([], [], ls="none", marker="o", ms=4.5, color="#333333", mfc="white",
@@ -1306,7 +1309,8 @@ def _read(path: str) -> Optional[pd.DataFrame]:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--fig", required=True, choices=("geometry", "lens", "causal", "triangulation", "rotation", "agreement",
-                             "agreement-ranks", "timing", "dependence", "single-layer"))
+                             "agreement-ranks", "timing", "dependence", "dependence-generated",
+                             "single-layer"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--analysis-dir", default="output/analysis")
     ap.add_argument("--lens-dir", default="output/lens_analysis")
@@ -1444,6 +1448,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for l, o in overwrite[m].items():
                 print(f"overwrite {m} from layer {l}: {o['estimate']:.2f} [{o['lo']:.2f}, {o['hi']:.2f}] n={o['n']}")
         out = fig_dependence(cells, overwrite, out_path=a.out, models=models)
+        print(f"wrote {out}")
+    elif a.fig == "dependence-generated":
+        # Share of generated answers changed, every turn kept and an
+        # unparseable answer treated as an answer of its own.
+        models = tuple(a.models.split(","))
+        gen = _read(os.path.join(a.analysis_dir, f"generation_check_{a.condition}.csv"))
+        gen = gen[gen["quantity"] == "changed_all"]
+        cells = gen[gen["arm"].isin(["equalise", "unrelated"])].assign(
+            run="unrelated_cum", quantity=lambda d: d["arm"])
+        overwrite = {m: {int(r.layer): {"estimate": float(r.estimate)}
+                         for r in gen[(gen["model"] == m) & (gen["arm"] == "overwrite")].itertuples()}
+                     for m in models}
+        out = fig_dependence(cells, overwrite, out_path=a.out, models=models,
+                             xlabel="generated answers\nchanged (%)",
+                             overwrite_xlabel="changed by\noverwriting (%)",
+                             xlim=(-1, 17.5), xticks=(0, 5, 10, 15))
         print(f"wrote {out}")
     elif a.fig == "single-layer":
         models = tuple(a.models.split(","))
