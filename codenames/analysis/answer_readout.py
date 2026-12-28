@@ -208,6 +208,25 @@ def rise_retained(split: pd.DataFrame, targets: pd.Series, *, low: int, high: in
 
 # ------------------------------------------------------------ generated answers
 
+def pooled_generation_check(parts, score: pd.DataFrame, layers, cluster: pd.Series,
+                            *, n_boot: int = N_BOOT) -> pd.DataFrame:
+    """``generation_check`` over runs on disjoint turns of one sample. The
+    no-op arm, run on some of the turns only, is read on those turns (its
+    ``n`` says how many): the share of answers it changes is the noise floor
+    of the readout."""
+    gen = pd.concat(parts, ignore_index=True)
+    clean = gen[gen["arm"] == "clean"]
+    if clean["row_id"].duplicated().any():
+        raise ValueError("generation runs overlap: a turn has more than one clean answer")
+    out = [generation_check(gen[gen["arm"] != "noop"], score, layers, cluster, n_boot=n_boot)]
+    noop_turns = set(gen.loc[gen["arm"] == "noop", "row_id"])
+    if noop_turns:
+        sub = gen[gen["row_id"].isin(noop_turns) & gen["arm"].isin(["clean", "noop"])]
+        floor = generation_check(sub, score, layers, cluster, n_boot=n_boot)
+        out.append(floor[floor["arm"] == "noop"])
+    return pd.concat(out, ignore_index=True)
+
+
 def _word(value) -> str:
     return "" if value is None or value != value else str(value).strip().lower()
 
@@ -235,9 +254,12 @@ def generation_check(gen: pd.DataFrame, score: pd.DataFrame, layers, cluster: pd
         s = s[s["row_id"].isin(clean_word.index)].set_index(["row_id", "arm"])
         rows = {}
         for r in g.itertuples():
-            if (r.row_id, r.arm) not in s.index:
+            # The no-op arm has no score-based run: its scores are the clean ones.
+            noop = r.arm == "noop"
+            key = (r.row_id, "equalise" if noop else r.arm)
+            if key not in s.index:
                 continue
-            ref = s.loc[(r.row_id, r.arm)]
+            ref = s.loc[key]
             words = [str(w).lower() for w in ref["cand_words"]]
             base_word = clean_word[r.row_id]
             base = rows.setdefault(r.row_id, {
@@ -247,7 +269,8 @@ def generation_check(gen: pd.DataFrame, score: pd.DataFrame, layers, cluster: pd
                 "promoted_clean": float(base_word == str(ref["counterfactual_word"]).lower())})
             word = _word(r.generated_word)
             arm = "unrelated" if r.arm.startswith("unrelated_") else r.arm
-            top = words[int(np.argmax(np.asarray(ref["cand_logits"], dtype=float)))]
+            top = words[int(np.argmax(np.asarray(
+                ref["cand_logits_clean" if noop else "cand_logits"], dtype=float)))]
             differs = float(word != base_word)
             both = base["parsed_clean"] * float(word != "")
             for key, value in {
@@ -267,7 +290,7 @@ def generation_check(gen: pd.DataFrame, score: pd.DataFrame, layers, cluster: pd
             if frame[column].map(lambda v: isinstance(v, list)).any():
                 frame[column] = frame[column].map(np.mean)
         frame.index.name = "row_id"
-        arms = [a for a in ARMS if f"agree_{a}" in frame.columns]
+        arms = [a for a in ARMS + ("noop",) if f"agree_{a}" in frame.columns]
         stats = {"agrees:clean": lambda t: 100 * t["agree_clean"] / t["one"],
                  "unparsed:clean": lambda t: 100 * (t["one"] - t["parsed_clean"]) / t["one"],
                  "is_promoted:clean": lambda t: 100 * t["promoted_clean"] / t["one"]}
@@ -308,8 +331,9 @@ def main(argv=None) -> int:
     ap.add_argument("--condition", default="no_social")
     ap.add_argument("--suffix", default="answer_cum",
                     help="Run tag: <model>_causal_equalise_<suffix>_<condition>.parquet")
-    ap.add_argument("--gen-suffix", default="answer_gen_cum",
-                    help="Run tag of the generation run on a subset of the same turns.")
+    ap.add_argument("--gen-suffix", default="answer_gen_cum,answer_gen_cum_ext",
+                    help="Run tags of the generation runs, on disjoint turns of the same "
+                         "sample; comma-separated, the files that exist are pooled.")
     ap.add_argument("--n-boot", type=int, default=N_BOOT)
     a = ap.parse_args(argv)
     cluster = giver_profiles(pd.read_csv(a.corpus))
@@ -323,10 +347,11 @@ def main(argv=None) -> int:
         df = read_equalise(path, drop=False)
         tables.append(cells(df, CUM_STARTS[m], cluster, n_boot=a.n_boot).assign(model=m))
         checks.append(manipulation_checks(df).assign(model=m))
-        gen_path = path.replace(f"_{a.suffix}_", f"_{a.gen_suffix}_")
-        if os.path.exists(gen_path):
-            gens.append(generation_check(pd.read_parquet(gen_path), df, CUM_STARTS[m],
-                                         cluster, n_boot=a.n_boot).assign(model=m))
+        gen_paths = [path.replace(f"_{a.suffix}_", f"_{tag}_") for tag in a.gen_suffix.split(",")]
+        parts = [pd.read_parquet(q) for q in gen_paths if os.path.exists(q)]
+        if parts:
+            gens.append(pooled_generation_check(parts, df, CUM_STARTS[m], cluster,
+                                                n_boot=a.n_boot).assign(model=m))
         split_path = path.replace(".parquet", "_split.parquet")
         if os.path.exists(split_path):
             split = pd.read_parquet(split_path)
