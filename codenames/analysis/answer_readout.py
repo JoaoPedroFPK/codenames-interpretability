@@ -39,6 +39,7 @@ from .rotation_checks import CUM_STARTS, N_BOOT, boot_stats, giver_profiles
 # (first peak, trough, second peak) of the similarity curve, per model.
 PEAKS = {"mistral": (5, 13, 23), "qwen": (9, 16, 22), "llama": (5, 12, 22)}
 ARMS = ("equalise", "unrelated", "overwrite", "promote", "promote_control")
+HANDLINGS = ("all", "rule", "parsed")   # unparseable generated answers
 
 
 def _lead(scores: np.ndarray, i: int) -> float:
@@ -211,12 +212,15 @@ def generation_check(gen: pd.DataFrame, score: pd.DataFrame, layers, cluster: pd
     """The arms read on the decoded answer, and its agreement with the scores.
 
     ``changed`` (G): share of turns whose generated answer differs from the
-    clean generation; an unparseable answer under an arm counts as changed,
-    and turns whose clean generation is unparseable are left out of G and
-    counted. ``agrees`` (A): share of all turns whose generated answer is the
-    top-scoring candidate of the score-based run under the same arm.
-    ``is_promoted`` (P_gen): share of all turns whose generated answer is the
-    promoted word. Rules: paper repo, prereg addendum of 2026-12-27.
+    clean generation, under three handlings of unparseable answers, all
+    decided during analysis (prereg note of 2026-12-28): ``all`` keeps every
+    turn and treats an unparseable answer as an answer of its own (the main
+    handling); ``rule`` leaves out turns whose clean generation is
+    unparseable and counts an unparseable answer under an arm as changed;
+    ``parsed`` keeps only turns parsed in both runs. ``agrees`` (A): share of
+    all turns whose generated answer is the top-scoring candidate of the
+    score-based run under the same arm. ``is_promoted`` (P_gen): share of all
+    turns whose generated answer is the promoted word.
     """
     clean_word = gen[gen["arm"] == "clean"].set_index("row_id")["generated_word"].map(_word)
     out = []
@@ -239,8 +243,13 @@ def generation_check(gen: pd.DataFrame, score: pd.DataFrame, layers, cluster: pd
             word = _word(r.generated_word)
             arm = "unrelated" if r.arm.startswith("unrelated_") else r.arm
             top = words[int(np.argmax(np.asarray(ref["cand_logits"], dtype=float)))]
+            differs = float(word != base_word)
+            both = base["parsed_clean"] * float(word != "")
             for key, value in {
-                    f"changed_{arm}": base["parsed_clean"] * float(word != base_word),
+                    f"chg_all_{arm}": differs, f"den_all_{arm}": 1.0,
+                    f"chg_rule_{arm}": base["parsed_clean"] * differs,
+                    f"den_rule_{arm}": base["parsed_clean"],
+                    f"chg_parsed_{arm}": both * differs, f"den_parsed_{arm}": both,
                     f"unparsed_{arm}": float(word == ""),
                     f"agree_{arm}": float(word == top),
                     f"promoted_{arm}": float(word == str(ref["counterfactual_word"]).lower()),
@@ -253,19 +262,22 @@ def generation_check(gen: pd.DataFrame, score: pd.DataFrame, layers, cluster: pd
             if frame[column].map(lambda v: isinstance(v, list)).any():
                 frame[column] = frame[column].map(np.mean)
         frame.index.name = "row_id"
-        arms = [a for a in ARMS if f"changed_{a}" in frame.columns]
+        arms = [a for a in ARMS if f"agree_{a}" in frame.columns]
         stats = {"agrees:clean": lambda t: 100 * t["agree_clean"] / t["one"],
                  "unparsed:clean": lambda t: 100 * (t["one"] - t["parsed_clean"]) / t["one"],
                  "is_promoted:clean": lambda t: 100 * t["promoted_clean"] / t["one"]}
+        share = lambda h, c: lambda t: 100 * t[f"chg_{h}_{c}"] / t[f"den_{h}_{c}"]
         for arm in arms:
-            stats[f"changed:{arm}"] = (
-                lambda c: lambda t: 100 * t[f"changed_{c}"] / t["parsed_clean"])(arm)
+            for h in HANDLINGS:
+                stats[f"changed_{h}:{arm}"] = share(h, arm)
             stats[f"agrees:{arm}"] = (lambda c: lambda t: 100 * t[f"agree_{c}"] / t["one"])(arm)
             stats[f"unparsed:{arm}"] = (
                 lambda c: lambda t: 100 * t[f"unparsed_{c}"] / t["one"])(arm)
         if {"equalise", "unrelated"} <= set(arms):
-            stats["changed:equalise-unrelated"] = lambda t: 100 * (
-                t["changed_equalise"] - t["changed_unrelated"]) / t["parsed_clean"]
+            for h in HANDLINGS:
+                stats[f"changed_{h}:equalise-unrelated"] = (
+                    lambda e, u: lambda t: e(t) - u(t))(share(h, "equalise"),
+                                                         share(h, "unrelated"))
         if {"promote", "promote_control"} <= set(arms):
             for arm in ("promote", "promote_control"):
                 stats[f"is_promoted:{arm}"] = (

@@ -28,8 +28,12 @@ def test_changed_agreement_and_promotion_shares():
 
     assert out["n_parsed_clean"].iloc[0] == 2
     # Turn 3 has no clean answer and is left out; turn 2 is unparseable, so changed.
-    assert value["changed", "equalise"] == 50.0
-    assert value["changed", "promote"] == 100.0
+    assert value["changed_rule", "equalise"] == 50.0
+    assert value["changed_rule", "promote"] == 100.0
+    # Every turn, an unparseable answer being an answer of its own: turns 2 and 3 change.
+    assert round(value["changed_all", "equalise"], 6) == round(200 / 3, 6)
+    # Only turn 1 is parsed in both runs.
+    assert value["changed_parsed", "equalise"] == 0.0
     assert round(value["unparsed", "equalise"], 6) == round(100 / 3, 6)
     assert round(value["agrees", "clean"], 6) == round(200 / 3, 6)
     assert value["agrees", "promote"] == 100.0
