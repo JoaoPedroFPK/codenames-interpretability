@@ -1254,6 +1254,61 @@ def fig_dependence(cells: pd.DataFrame, overwrite: Dict[str, Dict[int, Dict[str,
     return _save(fig, plt, out_path)
 
 
+def fig_dependence_difference(gen: pd.DataFrame, *, out_path: os.PathLike,
+                              models: Sequence[str] = ("mistral", "qwen", "llama"),
+                              handling: str = "all", width: float = 3.3,
+                              height: float = 2.2) -> Path:
+    """Generated answers changed, from each peak through the last block.
+    Left: equalising minus the unrelated-word control, in percentage points
+    (95% intervals over clue-giver profiles), with the control's own level
+    written beside each row. Right, on its own scale: the share changed by
+    overwriting every candidate with its corrupted-run state."""
+    plt = _icml_fig()
+    fig, (ax, axo) = plt.subplots(1, 2, figsize=(width, height), sharey=True,
+                                  gridspec_kw={"width_ratios": [1.55, 1.0], "wspace": 0.08})
+    g = gen[gen["quantity"] == f"changed_{handling}"]
+    ys, labels, y = [], [], 0.0
+    xmax = 11.5
+    for k in (0, 1):
+        for m in models:
+            s = model_style(m)
+            layer = sorted(g[g["model"] == m]["layer"].unique())[k]
+            row = g[(g["model"] == m) & (g["layer"] == layer)].set_index("arm")
+            d, u, o = row.loc["equalise-unrelated"], row.loc["unrelated"], row.loc["overwrite"]
+            ax.errorbar(d["estimate"], y, xerr=[[d["estimate"] - d["profile_lo"]],
+                                                [d["profile_hi"] - d["estimate"]]],
+                        fmt=s["marker"], color=s["color"], ms=4.5, lw=1.0, capsize=0, zorder=3)
+            ax.text(xmax - 0.2, y, f"{u['estimate']:.1f}", va="center", ha="right", fontsize=7,
+                    color="#555555")
+            axo.barh(y, o["estimate"], height=0.5, color=s["color"], alpha=0.55, lw=0, zorder=2)
+            axo.text(o["estimate"] + 2, y, f"{o['estimate']:.0f}", va="center", ha="left",
+                     fontsize=7)
+            ys.append(y)
+            labels.append(f"{s['label']}, layer {layer}")
+            y += 1.0
+        y += 0.75
+    for a in (ax, axo):
+        a.axvline(0, color="#444444", lw=0.6, zorder=1)
+    n = len(models)
+    for k, name in enumerate(("from the first peak", "from the second peak")):
+        ax.text(0.04, ys[k * n] - 0.58, name, transform=ax.get_yaxis_transform(), ha="left",
+                va="bottom", fontsize=7, fontstyle="italic", color="#333333")
+    ax.text(xmax - 0.2, ys[0] - 0.58, "control (%)", ha="right", va="bottom", fontsize=7,
+            color="#555555")
+    ax.set_yticks(ys)
+    ax.set_yticklabels(labels)
+    ax.set_ylim(ys[-1] + 0.6, ys[0] - 1.2)
+    ax.set_xlim(-3.5, xmax)
+    ax.set_xticks([-2, 0, 2, 4, 6, 8])
+    axo.set_xlim(0, 100)
+    axo.set_xticks([0, 25, 50, 75])
+    axo.tick_params(axis="y", length=0)
+    ax.set_xlabel("answers changed, equalising\nminus control (points)")
+    axo.set_xlabel("changed by\noverwriting (%)")
+    fig.subplots_adjust(top=0.97, bottom=0.2)
+    return _save(fig, plt, out_path)
+
+
 def fig_single_layer(conc_by_layer: pd.DataFrame, sweeps: Dict[str, pd.DataFrame], *,
                      out_path: os.PathLike, unrelated: Optional[Dict[str, pd.DataFrame]] = None,
                      models: Sequence[str] = ("mistral", "qwen", "llama"),
@@ -1454,16 +1509,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # unparseable answer treated as an answer of its own.
         models = tuple(a.models.split(","))
         gen = _read(os.path.join(a.analysis_dir, f"generation_check_{a.condition}.csv"))
-        gen = gen[gen["quantity"] == "changed_all"]
-        cells = gen[gen["arm"].isin(["equalise", "unrelated"])].assign(
-            run="unrelated_cum", quantity=lambda d: d["arm"])
-        overwrite = {m: {int(r.layer): {"estimate": float(r.estimate)}
-                         for r in gen[(gen["model"] == m) & (gen["arm"] == "overwrite")].itertuples()}
-                     for m in models}
-        out = fig_dependence(cells, overwrite, out_path=a.out, models=models,
-                             xlabel="generated answers\nchanged (%)",
-                             overwrite_xlabel="changed by\noverwriting (%)",
-                             xlim=(-1, 17.5), xticks=(0, 5, 10, 15))
+        out = fig_dependence_difference(gen, out_path=a.out, models=models)
         print(f"wrote {out}")
     elif a.fig == "single-layer":
         models = tuple(a.models.split(","))
