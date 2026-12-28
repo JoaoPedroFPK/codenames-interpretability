@@ -36,6 +36,8 @@ import os
 import numpy as np
 import pandas as pd
 
+from .equalise_io import read_equalise
+
 from codenames.analysis.answer_agreement import closest_words
 from codenames.analysis.rotation_checks import CUM_STARTS, N_BOOT, _per_turn, boot_stats, giver_profiles
 
@@ -109,8 +111,8 @@ def main(argv=None) -> int:
     rows = []
     for m in a.models.split(","):
         base = os.path.join(a.output_dir, f"{m}_outputs")
-        runs = {"single": pd.read_parquet(os.path.join(base, f"{m}_causal_equalise_unrelated_{a.condition}.parquet")),
-                "held": pd.read_parquet(os.path.join(base, f"{m}_causal_equalise_unrelated_cum_{a.condition}.parquet"))}
+        runs = {"single": read_equalise(os.path.join(base, f"{m}_causal_equalise_unrelated_{a.condition}.parquet")),
+                "held": read_equalise(os.path.join(base, f"{m}_causal_equalise_unrelated_cum_{a.condition}.parquet"))}
         for k, layer in enumerate(CUM_STARTS[m]):
             grp_df = groups_at(m, a.output_dir, a.condition, layer, target)
             for run, df in runs.items():

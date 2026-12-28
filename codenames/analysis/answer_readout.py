@@ -34,6 +34,8 @@ import os
 import numpy as np
 import pandas as pd
 
+from .equalise_io import read_equalise
+
 from .rotation_checks import CUM_STARTS, N_BOOT, boot_stats, giver_profiles
 
 # (first peak, trough, second peak) of the similarity curve, per model.
@@ -59,8 +61,11 @@ def per_turn(cell: pd.DataFrame) -> pd.DataFrame:
         if len(words) < 2 or not np.isfinite(clean).all():
             continue
         a = int(np.argmax(clean))
+        # A turn without a valid corrupted run adds nothing to either sum of
+        # the target-based share; every other quantity keeps it.
+        has_d = bool(np.isfinite(r.ld_corrupt))
         base = rows.setdefault(r.row_id, {
-            "one": 1.0, "M": _lead(clean, a), "D": r.ld_clean - r.ld_corrupt,
+            "one": 1.0, "M": _lead(clean, a), "D": r.ld_clean - r.ld_corrupt if has_d else 0.0,
             "answer_recorded": words[a] == str(r.recorded_answer).lower(),
             "answer_is_target": words[a] in {str(t).lower() for t in r.targets}})
         scores = np.asarray(r.cand_logits, dtype=float)
@@ -69,7 +74,7 @@ def per_turn(cell: pd.DataFrame) -> pd.DataFrame:
         values = {
             f"lost_{arm}": base["M"] - _lead(scores, a),
             f"flip_{arm}": float(int(np.argmax(scores)) != a),
-            f"ld_lost_{arm}": r.ld_clean - r.ld_intervened,
+            f"ld_lost_{arm}": r.ld_clean - r.ld_intervened if has_d else 0.0,
             f"topw_{arm}": float(int(np.argmax(scores)) == w),
             f"shift_{arm}": float((scores[w] - scores[a]) - (clean[w] - clean[a])),
         }
@@ -315,7 +320,7 @@ def main(argv=None) -> int:
         if not os.path.exists(path):
             print(f"  {m}: no run at {path}")
             continue
-        df = pd.read_parquet(path)
+        df = read_equalise(path, drop=False)
         tables.append(cells(df, CUM_STARTS[m], cluster, n_boot=a.n_boot).assign(model=m))
         checks.append(manipulation_checks(df).assign(model=m))
         gen_path = path.replace(f"_{a.suffix}_", f"_{a.gen_suffix}_")

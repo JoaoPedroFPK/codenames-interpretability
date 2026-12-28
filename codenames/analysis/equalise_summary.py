@@ -35,6 +35,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from .equalise_io import read_equalise
+
 SEED = 2026
 N_BOOT = 10_000
 
@@ -209,7 +211,7 @@ def key_numbers(sweep: Optional[pd.DataFrame], dose: Optional[pd.DataFrame],
 
 
 def _maybe(path: str) -> Optional[pd.DataFrame]:
-    return pd.read_parquet(path) if os.path.exists(path) else None
+    return read_equalise(path) if os.path.exists(path) else None
 
 
 def _first(*paths: str) -> str:

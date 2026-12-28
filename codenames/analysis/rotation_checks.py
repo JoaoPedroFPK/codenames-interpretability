@@ -33,6 +33,8 @@ from typing import Dict, Sequence
 import numpy as np
 import pandas as pd
 
+from .equalise_io import read_equalise
+
 SEED = 2026
 N_BOOT = 2000
 # Peaks (first, second) and the trough layer reported in the paper, per model.
@@ -212,7 +214,7 @@ def main(argv=None) -> int:
             keep = set(gen.loc[gen["generated_correct"].astype(bool), "row_id"])
 
         def read(path, keep=keep):
-            df = pd.read_parquet(path)
+            df = read_equalise(path)
             return df if keep is None else df[df["row_id"].isin(keep)]
 
         sweep = read(os.path.join(base, f"{m}_causal_equalise_sweep_{a.condition}.parquet"))

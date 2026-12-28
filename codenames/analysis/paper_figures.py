@@ -22,6 +22,8 @@ from typing import Dict, Optional, Sequence
 import numpy as np
 import pandas as pd
 
+from .equalise_io import read_equalise
+
 from .figures import (
     DEPTH_LABEL,
     PAPER_W,
@@ -1042,11 +1044,11 @@ def fig_agreement_ranks(agree: pd.DataFrame, ranks: pd.DataFrame, *, out_path: o
 
     ax = fig.add_subplot(outer[0])
     n = int(ranks["n_candidates"].iloc[0])
-    ymax = int(ranks["rank"].max()) + 2        # the axis stops just past the worst rank
+    ymax = int(ranks["rank"].max())            # the axis stops just past the worst rank
     ax.plot(ranks["layer"], ranks["rank"], color=tcol, lw=1.2, marker="o", markersize=2.6, zorder=3)
     _mark_peaks(ax, peaks_by_model[example_model])
     for k, x in enumerate(peaks_by_model[example_model]):
-        ax.text(x + 0.4, ymax + 0.3, f"peak {k + 1}", ha="left", va="bottom", fontsize=7, color="#555555")
+        ax.text(x + 0.4, 4.6, f"peak {k + 1}", ha="left", va="center", fontsize=7, color="#555555")
     last = int(ranks["layer"].max())
     notes = [(0, (6, 0), "left", "center"), (None, (0, -5), "center", "top"),
              (last, (-6, -1), "right", "top")]
@@ -1058,8 +1060,13 @@ def fig_agreement_ranks(agree: pd.DataFrame, ranks: pd.DataFrame, *, out_path: o
             continue
         ax.annotate(r["closest"], (r["layer"], r["rank"]), xytext=off,
                     textcoords="offset points", ha=ha, va=va, fontsize=7, color=ccol)
-    ax.set_ylim(ymax + 0.6, 0.2)
-    ax.set_yticks([t for t in (1, 3, 5, 7, 9, 11, 13, 15, 17) if t <= ymax])
+    # Log scale: one or two places lost near the top are what the panel is about.
+    ax.set_yscale("log")
+    ax.set_ylim(ymax * 1.45, 0.8)
+    ticks = [t for t in (1, 2, 3, 5, 9, 17) if t <= ymax]
+    ax.set_yticks(ticks)
+    ax.set_yticklabels([str(t) for t in ticks])
+    ax.minorticks_off()
     ax.set_xlim(-0.6, last + 0.6)
     ax.set_xlabel("Layer")
     ax.set_ylabel(f"rank of\n{target}")
@@ -1497,7 +1504,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             base = os.path.join("output", f"{m}_outputs")
             ow = pd.read_parquet(os.path.join(
                 base, f"{m}_causal_effects_grid_counterfactual_cumoverwrite_{a.condition}_noise.parquet"))
-            sw = pd.read_parquet(os.path.join(base, f"{m}_causal_equalise_sweep_{a.condition}.parquet"),
+            sw = read_equalise(os.path.join(base, f"{m}_causal_equalise_sweep_{a.condition}.parquet"),
                                  columns=["row_id", "layer", "arm", "ld_clean", "ld_corrupt"])
             overwrite[m] = {int(l): overwrite_from_layer(ow, sw, int(l)) for l in sorted(ow["layer"].unique())}
             for l, o in overwrite[m].items():
@@ -1514,14 +1521,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif a.fig == "single-layer":
         models = tuple(a.models.split(","))
         cols = ["row_id", "layer", "arm", "ld_clean", "ld_corrupt", "ld_intervened"]
-        sweeps = {m: pd.read_parquet(os.path.join(
+        sweeps = {m: read_equalise(os.path.join(
             "output", f"{m}_outputs", f"{m}_causal_equalise_sweep_{a.condition}.parquet"), columns=cols)
             for m in models}
         unrelated = {}
         for m in models:
             pq = os.path.join("output", f"{m}_outputs", f"{m}_causal_equalise_unrelated_{a.condition}.parquet")
             if os.path.exists(pq):
-                unrelated[m] = pd.read_parquet(pq, columns=cols)
+                unrelated[m] = read_equalise(pq, columns=cols)
         out = fig_single_layer(
             _read(os.path.join(a.analysis_dir, "analysis_concordance_by_layer.csv")),
             sweeps, out_path=a.out, unrelated=unrelated, models=models,
@@ -1535,14 +1542,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               f"{m}_causal_equalise_sweep_{a.condition}.parquet")
             if not os.path.exists(pq):
                 raise SystemExit(f"--fig rotation: {pq} is missing")
-            sweeps[m] = pd.read_parquet(pq, columns=["row_id", "layer", "arm", "ld_clean",
+            sweeps[m] = read_equalise(pq, columns=["row_id", "layer", "arm", "ld_clean",
                                                      "ld_corrupt", "ld_intervened"])
         unrelated = {}
         for m in models:
             pq = os.path.join("output", f"{m}_outputs",
                               f"{m}_causal_equalise_unrelated_{a.condition}.parquet")
             if os.path.exists(pq):
-                unrelated[m] = pd.read_parquet(pq, columns=["row_id", "layer", "arm", "ld_clean",
+                unrelated[m] = read_equalise(pq, columns=["row_id", "layer", "arm", "ld_clean",
                                                             "ld_corrupt", "ld_intervened"])
         out = fig_rotation(
             _read(os.path.join(a.analysis_dir, "analysis_concordance_by_layer.csv")),
