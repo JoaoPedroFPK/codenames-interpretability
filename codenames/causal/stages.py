@@ -699,8 +699,17 @@ def run_equalise_stage(
         corrupt_prompt = ctx.prompt(pair.row_id, pair.donor_hint)
         suffix, p_star = ctx.measurement(pair.row_id, clean_prompt)
         p_read = readout_index(p_star)
+        # The corrupted run must not see the clean hint again through the
+        # forced answer text (pairs.substitute_hint), as in the patching stages.
+        # Until 2026-12-28 this stage forced the clean text unchanged, which
+        # only matters where the answer text quotes the hint (Mistral).
+        corrupt_suffix = substitute_hint(suffix, str(pair.hint), str(pair.donor_hint))
+        if ctx.joint_len(clean_prompt + suffix) != \
+                ctx.joint_len(corrupt_prompt + corrupt_suffix):
+            ctx.suffix_misaligned += 1
+            continue
         clean_text = clean_prompt + suffix
-        corrupt_text = corrupt_prompt + suffix
+        corrupt_text = corrupt_prompt + corrupt_suffix
 
         table = ctx.table(pair.row_id)
         board = list(ctx.by_id.loc[pair.row_id, "candidates"])
@@ -936,6 +945,9 @@ def run_equalise_stage(
                     rows.append(row)
     if stop_after_pairs is None:
         ckpt.commit(rows, len(pairs))
+    if ctx.suffix_misaligned:
+        print(f"  [equalise] {ctx.suffix_misaligned} pairs dropped: forced answer "
+              f"text misaligned after the hint substitution")
     return pd.DataFrame(rows)
 
 

@@ -169,3 +169,18 @@ def test_resume_refuses_a_run_with_other_settings(tiny, tmp_path):
     _run(tiny, layers=[1], stop_after_pairs=2, **ckpt)
     with pytest.raises(SystemExit, match="--resume"):
         _run(tiny, layers=[2], resume=True, **ckpt)
+
+
+def test_the_corrupted_run_is_forced_with_the_replacement_hint(tiny, monkeypatch):
+    from codenames.causal import stages
+    seen = []
+
+    def spy(suffix, clean_hint, donor_hint):
+        seen.append((clean_hint, donor_hint))
+        return suffix
+
+    monkeypatch.setattr(stages, "substitute_hint", spy)
+    out = _run(tiny, arms=("equalise",), layers=[1])
+    hints = set(_frame()["output"])
+    assert len(seen) == out["row_id"].nunique()
+    assert all(clean in hints and donor in hints and clean != donor for clean, donor in seen)
