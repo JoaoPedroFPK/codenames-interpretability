@@ -108,13 +108,15 @@ def fig_geometry(conc_by_layer: pd.DataFrame, margins: pd.DataFrame,
                  condition: str = "no_social", panels: str = "abcd",
                  human_accuracy: Optional[float] = None,
                  panel_b_models: Optional[Sequence[str]] = None,
-                 panel_a_models: Optional[Sequence[str]] = None) -> Path:
+                 panel_a_models: Optional[Sequence[str]] = None,
+                 exclude_models: Sequence[str] = ()) -> Path:
     """(a) decoder g(l) with humps, generation reference lines and the
     random-init null; (b) anisotropy-adjusted margin, all models; (c) mean
     pairwise-cosine anisotropy, all models; (d) positional confound rho.
     ``panels="ab"`` renders the one-row version, ``panels="a"`` the single
     main-text panel. ``panel_a_models`` overrides the decoders drawn in (a)
     (e.g. to add a base variant in the appendix); the null is always drawn.
+    ``exclude_models`` are left out of panels (b) to (d).
     """
     two_rows = panels == "abcd"
     single = panels == "a"
@@ -167,7 +169,8 @@ def fig_geometry(conc_by_layer: pd.DataFrame, margins: pd.DataFrame,
     # (b), (c) margins and anisotropy for every model ---------------------
     mg = margins[(margins["pooling_method"] == pooling)
                  & (margins["condition"] == condition)]
-    models = _ordered_models(pd.concat([mg[["model"]], confound[["model"]]]))
+    models = [m for m in _ordered_models(pd.concat([mg[["model"]], confound[["model"]]]))
+              if m not in set(exclude_models)]
     b_models = list(panel_b_models) if panel_b_models else models
     for m in models:
         sub = mg[mg["model"] == m].sort_values("layer_frac")
@@ -1385,6 +1388,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--panel-b-models", default=None, help="comma-separated subset for panel (b)")
     ap.add_argument("--panel-a-models", default=None,
                     help="comma-separated decoders drawn in panel (a) (default: mistral,qwen)")
+    ap.add_argument("--exclude-models", default="",
+                    help="--fig geometry: comma-separated models left out of panels (b) to (d)")
     ap.add_argument("--emergence", default="mistral=20,qwen=25",
                     help="model=layer pairs for the lens emergence marker")
     ap.add_argument("--pooling", default="mean")
@@ -1410,7 +1415,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             out_path=a.out, pooling=a.pooling, condition=a.condition, panels=a.panels,
             human_accuracy=a.human_accuracy,
             panel_b_models=a.panel_b_models.split(",") if a.panel_b_models else None,
-            panel_a_models=a.panel_a_models.split(",") if a.panel_a_models else None)
+            panel_a_models=a.panel_a_models.split(",") if a.panel_a_models else None,
+            exclude_models=[m for m in a.exclude_models.split(",") if m])
         print(f"wrote {out}")
     elif a.fig == "lens":
         out = fig_lens(
